@@ -1,0 +1,20 @@
+[package]
+name = "novem-firmware"
+description = "Parsers and analysis helpers for Panasonic UPD body firmware and L-mount PLF lens firmware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+crc32fast.workspace = true
+hex.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

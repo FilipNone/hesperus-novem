@@ -1,0 +1,25 @@
+name: Bug report
+description: Something in Hesperus Novem doesn't work
+body:
+  - type: markdown
+    attributes:
+      value: Never attach firmware, dumps or keys. For firmware files, give the name, size and SHA-256 only.
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Command you ran, full output, what you expected.
+    validations:
+      required: true

@@ -1,0 +1,29 @@
+[package]
+name = "novem-cli"
+description = "Command-line tools for Hesperus Novem: firmware inspection, private folder checks, headless runs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "novem"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+novem-core.workspace = true
+novem-firmware.workspace = true
+novem-s9.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

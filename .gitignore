@@ -1,0 +1,25 @@
+# Build output
+/target/
+
+# Private material: firmware, dumps, keys, datasheets, captures.
+# Never commit anything from here. See docs/private-folder.md.
+/private/
+
+# Anything that looks like vendor firmware or a dump, wherever it lands
+*.upd
+*.plf
+*.bin
+*.dump
+*.rom
+!crates/**/tests/data/*.bin
+
+# Emulator runtime output
+/out/
+/sd-card/
+*.novem-state
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

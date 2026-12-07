@@ -1,0 +1,23 @@
+[package]
+name = "novem-gui"
+description = "Desktop frontend for Hesperus Novem: the DC-S9 body, its controls and the rear LCD"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "novem-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+image.workspace = true
+novem-core.workspace = true
+novem-s9.workspace = true
+
+[lints]
+workspace = true

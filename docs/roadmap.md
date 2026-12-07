@@ -1,0 +1,61 @@
+# Roadmap
+
+Each phase ends with something you can run.
+
+## Phase 0: framework (done)
+
+Workspace, bus and devices, scheduler, CPU interface, firmware parsers, machine definition, CLI, GUI with every control wired to a test screen, CI and licence checks.
+
+## Phase 1: identify the hardware
+
+Needs the board photos, a flash dump and the firmware files from `private/`.
+
+- Read the chip markings: SoC, DRAM, flash, PMIC, Wi-Fi/BT module, touch controller, LCD driver.
+- Find debug ports (UART first) and log a boot.
+- Parse the flash dump: partition layout, which parts are plaintext, where calibration data lives.
+- Run `novem probe` on any plaintext code to settle the CPU architecture.
+
+Done when `docs/hardware.md` has a part number or a solid guess for every block and we know the CPU instruction set.
+
+## Phase 2: CPU core
+
+Write the CPU core(s) the SoC needs, in Rust under GPL-3.0-or-later. QEMU and Unicorn can't be used because their GPL-2.0-only licence is incompatible with GPLv3. Test against hand-written instruction sequences and, where licences allow, public conformance suites.
+
+Done when the core passes its tests and runs the first instructions of the boot code from a dump.
+
+## Phase 3: early boot
+
+- Map boot ROM, SRAM and DRAM.
+- Stub every peripheral the boot code touches, using the unmapped-access log to find them.
+- Implement the interrupt controller, timers, UART and the storage controller.
+- Get the bootloader to load and start the main program.
+
+Done when the emulator prints the camera's boot log.
+
+## Phase 4: the OS and the screen
+
+- Model the display controller and LCD panel so the firmware's own UI appears.
+- Model the touch controller and the button/dial inputs as the firmware reads them.
+- Real-time clock, power management chip, battery gauge.
+
+Done when the camera reaches its live-view screen (with no image) and the menus work.
+
+## Phase 5: imaging
+
+- Sensor interface: feed frames from a file, a webcam or a synthetic scene.
+- The image pipeline blocks the firmware uses, whichever the SoC has in hardware.
+- Stabiliser and gyro, phase-detect AF data, lens communication (emulating the lens MCU from its PLF firmware).
+
+Done when the camera takes a photo that ends up as a JPEG and RW2 on the virtual SD card.
+
+## Phase 6: video and I/O
+
+- Video encoders, MP4/MOV writing, audio input.
+- SD card at UHS-II speeds, USB device modes (mass storage, PTP, webcam), HDMI output.
+- Wi-Fi and Bluetooth, bridged to the host so LUMIX Lab can connect.
+
+Done when every feature in the owner's manual works.
+
+## Phase 7: accuracy
+
+Timing, power-on and power-off behaviour, error screens, battery and heat warnings, compared against the real camera with the reference captures in `private/reference/`.
