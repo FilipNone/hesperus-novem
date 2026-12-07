@@ -9,39 +9,26 @@
       <stop offset="0.82" stop-color="#9a4a6a"/>
       <stop offset="1" stop-color="#f08a4b"/>
     </linearGradient>
-    <radialGradient id="glow" cx="128.0" cy="122.0" r="34" gradientUnits="userSpaceOnUse">
+    <radialGradient id="glow" cx="128.0" cy="128.0" r="34" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#fff4d6" stop-opacity="0.9"/>
       <stop offset="0.35" stop-color="#ffd98a" stop-opacity="0.35"/>
       <stop offset="1" stop-color="#ffd98a" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="bladeA" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2a3a63"/>
-      <stop offset="1" stop-color="#16213d"/>
-    </linearGradient>
-    <linearGradient id="bladeB" x1="1" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#23325a"/>
-      <stop offset="1" stop-color="#121b33"/>
-    </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#5a6f9e"/>
-      <stop offset="1" stop-color="#26345a"/>
-    </linearGradient>
   </defs>
-  <circle cx="128.0" cy="128.0" r="126" fill="url(#ring)"/>
-  <circle cx="128.0" cy="128.0" r="117.0" fill="#0a1124"/>
+  <circle cx="128.0" cy="128.0" r="126" fill="#2c2e31"/>
+  <circle cx="128.0" cy="128.0" r="117.0" fill="#1e1f22"/>
   <path d="M128.00 78.00 L160.14 89.70 L177.24 119.32 L171.30 153.00 L145.10 174.98 L110.90 174.98 L84.70 153.00 L78.76 119.32 L95.86 89.70 Z" fill="url(#sky)"/>
-  <circle cx="128.0" cy="122.0" r="34" fill="url(#glow)"/>
-  <path d="M128.0 92.0 Q132.2 117.8 151.4 122.0 Q132.2 126.2 128.0 149.0 Q123.8 126.2 104.6 122.0 Q123.8 117.8 128.0 92.0 Z" fill="#fff8e7"/>
-  <g stroke="#070c1a" stroke-width="1.6" stroke-linejoin="round">
-    <path d="M128.00 78.00 L211.59 47.57 A116.0 116.0 0 0 1 243.73 120.12 L160.14 89.70 Z" fill="url(#bladeA)"/>
-    <path d="M160.14 89.70 L243.73 120.12 A116.0 116.0 0 0 1 221.72 196.36 L177.24 119.32 Z" fill="url(#bladeB)"/>
-    <path d="M177.24 119.32 L221.72 196.36 A116.0 116.0 0 0 1 155.85 240.61 L171.30 153.00 Z" fill="url(#bladeA)"/>
-    <path d="M171.30 153.00 L155.85 240.61 A116.0 116.0 0 0 1 76.96 232.17 L145.10 174.98 Z" fill="url(#bladeB)"/>
-    <path d="M145.10 174.98 L76.96 232.17 A116.0 116.0 0 0 1 21.94 174.98 L110.90 174.98 Z" fill="url(#bladeA)"/>
-    <path d="M110.90 174.98 L21.94 174.98 A116.0 116.0 0 0 1 16.55 95.82 L84.70 153.00 Z" fill="url(#bladeB)"/>
-    <path d="M84.70 153.00 L16.55 95.82 A116.0 116.0 0 0 1 63.31 31.71 L78.76 119.32 Z" fill="url(#bladeA)"/>
-    <path d="M78.76 119.32 L63.31 31.71 A116.0 116.0 0 0 1 140.34 12.66 L95.86 89.70 Z" fill="url(#bladeB)"/>
-    <path d="M95.86 89.70 L140.34 12.66 A116.0 116.0 0 0 1 211.59 47.57 L128.00 78.00 Z" fill="url(#bladeA)"/>
+  <circle cx="128.0" cy="128.0" r="34" fill="url(#glow)"/>
+  <path d="M128.0 98.0 Q132.2 123.8 151.4 128.0 Q132.2 132.2 128.0 158.0 Q123.8 132.2 104.6 128.0 Q123.8 123.8 128.0 98.0 Z" fill="#fff8e7"/>
+  <g stroke="#1e1f22" stroke-width="1.6" stroke-linejoin="round">
+    <path d="M128.00 78.00 L211.59 47.57 A116.0 116.0 0 0 1 243.73 120.12 L160.14 89.70 Z" fill="#64676c"/>
+    <path d="M160.14 89.70 L243.73 120.12 A116.0 116.0 0 0 1 221.72 196.36 L177.24 119.32 Z" fill="#4f5257"/>
+    <path d="M177.24 119.32 L221.72 196.36 A116.0 116.0 0 0 1 155.85 240.61 L171.30 153.00 Z" fill="#3d4044"/>
+    <path d="M171.30 153.00 L155.85 240.61 A116.0 116.0 0 0 1 76.96 232.17 L145.10 174.98 Z" fill="#64676c"/>
+    <path d="M145.10 174.98 L76.96 232.17 A116.0 116.0 0 0 1 21.94 174.98 L110.90 174.98 Z" fill="#4f5257"/>
+    <path d="M110.90 174.98 L21.94 174.98 A116.0 116.0 0 0 1 16.55 95.82 L84.70 153.00 Z" fill="#3d4044"/>
+    <path d="M84.70 153.00 L16.55 95.82 A116.0 116.0 0 0 1 63.31 31.71 L78.76 119.32 Z" fill="#64676c"/>
+    <path d="M78.76 119.32 L63.31 31.71 A116.0 116.0 0 0 1 140.34 12.66 L95.86 89.70 Z" fill="#4f5257"/>
+    <path d="M95.86 89.70 L140.34 12.66 A116.0 116.0 0 0 1 211.59 47.57 L128.00 78.00 Z" fill="#3d4044"/>
   </g>
-  <path d="M128.00 78.00 L160.14 89.70 L177.24 119.32 L171.30 153.00 L145.10 174.98 L110.90 174.98 L84.70 153.00 L78.76 119.32 L95.86 89.70 Z" fill="none" stroke="#9fb4e6" stroke-opacity="0.55" stroke-width="1.4" stroke-linejoin="round"/>
 </svg>
