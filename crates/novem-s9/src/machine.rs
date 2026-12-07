@@ -58,6 +58,8 @@ pub const NAND_BASE: u64 = 0x1980_0000;
 pub const NAND_LEN: u64 = 0x1_0000;
 pub const SDMA_BASE: u64 = 0x1900_0000;
 pub const SDMA_LEN: u64 = 0x1_0000;
+/// Generic timer rate. U-Boot writes it to CNTFRQ_EL0 on entry.
+pub const COUNTER_HZ: u64 = 24_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MachineConfig {
@@ -235,6 +237,7 @@ impl Machine {
         }
         let mut cpu = Aarch64::new(Aarch64Config {
             cpu_hz: self.config.cpu_hz,
+            counter_hz: COUNTER_HZ,
             ..Aarch64Config::default()
         });
         cpu.set_reset_vector(LOADER2_LOAD);

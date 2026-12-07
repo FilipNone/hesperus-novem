@@ -17,6 +17,8 @@ Needs the board photos, a flash dump and the firmware files from `private/`.
 
 Done when `docs/hardware.md` has a part number or a solid guess for every block and we know the CPU instruction set.
 
+Status: the firmware has settled the SoC (Socionext SC2006, four Cortex-A53 cores, so AArch64), its memory map, the NAND geometry, the Wi-Fi/Bluetooth chip and the sensor part. DRAM, power, touch, LCD driver, gyro, codec and sub-microcontroller parts are still open; they need board photos or console captures.
+
 ## Phase 2: CPU core
 
 Write the CPU core(s) the SoC needs, in Rust under GPL-3.0-or-later. QEMU and Unicorn can't be used because their GPL-2.0-only licence is incompatible with GPLv3. Test against hand-written instruction sequences and, where licences allow, public conformance suites.

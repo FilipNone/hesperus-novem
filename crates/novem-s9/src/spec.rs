@@ -51,6 +51,8 @@ pub const SENSOR: SensorSpec = SensorSpec {
 pub enum Confidence {
     /// Stated in Panasonic documentation.
     Official,
+    /// Read from the S9's firmware or its service console. Not yet seen on the board.
+    Firmware,
     /// From reviews, teardowns or firmware research. Needs confirming on hardware.
     Reported,
     /// Not known yet.
@@ -79,22 +81,33 @@ const fn c(
     }
 }
 
-use Confidence::{Official, Reported, Unknown};
+use Confidence::{Firmware, Official, Reported, Unknown};
 
 /// Everything that has to be emulated, with what we know about each part.
 pub const COMPONENTS: &[Component] = &[
     c(
         "SoC",
-        "Venus Engine, L2 Technology generation (same as S5II). CPU core type, clock and memory map unknown",
+        "Socionext Milbeaut SC2006, the L2 generation Venus Engine: 4x Cortex-A53, GICv3, 24 MHz generic timer. Linux gets one core. Core clock unknown",
+        Some("SC2006"),
+        Firmware,
+    ),
+    c(
+        "Accelerators",
+        "XM6 vision DSP (two channels), VeriSilicon VIP neural network unit and a Vivante GPU, all driven by the RTOS application",
+        None,
+        Firmware,
+    ),
+    c(
+        "DRAM",
+        "Mapped from 0x4_0000_0000, at least 2.7 GiB in use, four PHYs. Size and type unknown",
         None,
         Unknown,
     ),
-    c("DRAM", "Main memory. Size and type unknown", None, Unknown),
     c(
         "Boot storage",
-        "Holds the bootloader and decrypted firmware. Type (eMMC, NAND, SPI NOR) unknown",
+        "Raw NAND on a Cadence controller: 2 KiB pages, 64-byte spare, 128 KiB blocks. Chip unknown",
         None,
-        Unknown,
+        Firmware,
     ),
     c(
         "Image sensor",
@@ -103,10 +116,10 @@ pub const COMPONENTS: &[Component] = &[
         Official,
     ),
     c(
-        "Image sensor vendor",
-        "Sony Semiconductor, per public sources",
-        None,
-        Reported,
+        "Image sensor part",
+        "Sony IMX410, the only sensor the firmware names (in its ISO gain table)",
+        Some("IMX410"),
+        Firmware,
     ),
     c(
         "Stabiliser",
@@ -115,10 +128,22 @@ pub const COMPONENTS: &[Component] = &[
         Official,
     ),
     c(
+        "Motion sensor",
+        "Gyro and accelerometer for the stabiliser. The driver's name points to Analog Devices; part unknown",
+        None,
+        Unknown,
+    ),
+    c(
         "Rear LCD",
         "3.0\" 1.84M-dot (960x640) free-angle monitor",
         None,
         Official,
+    ),
+    c(
+        "LCD driver",
+        "Set up over one of the SoC's clocked serial ports. Part unknown",
+        None,
+        Unknown,
     ),
     c(
         "Touch panel",
@@ -126,12 +151,24 @@ pub const COMPONENTS: &[Component] = &[
         None,
         Official,
     ),
+    c(
+        "Touch controller",
+        "Part unknown; the firmware only names the panel model, inx2",
+        None,
+        Unknown,
+    ),
     c("Card slot", "One SD slot, UHS-I/UHS-II", None, Official),
     c(
         "USB",
         "USB Type-C, 10 Gbps, USB-PD charging and power",
         None,
         Official,
+    ),
+    c(
+        "USB controller",
+        "Synopsys DWC3 in the SoC, device mode. Type-C logic on an I3C bus",
+        None,
+        Firmware,
     ),
     c(
         "HDMI",
@@ -152,12 +189,24 @@ pub const COMPONENTS: &[Component] = &[
         Official,
     ),
     c(
+        "Audio codec",
+        "Probably Cirrus Logic: the firmware calls it CRUS and its registers follow the WM8994 layout. Part unknown",
+        None,
+        Unknown,
+    ),
+    c(
         "Wi-Fi",
         "2.4 GHz (STA/AP) 802.11b/g/n, 5 GHz (STA) 802.11a/n/ac, WPA3",
         None,
         Official,
     ),
     c("Bluetooth", "Bluetooth 5.0 Low Energy", None, Official),
+    c(
+        "Wi-Fi/BT chip",
+        "Qualcomm Atheros QCA9377: Wi-Fi over SDIO, Bluetooth over a UART",
+        Some("QCA9377"),
+        Firmware,
+    ),
     c(
         "Battery",
         "DMW-BLK22 Li-ion, 2200 mAh, USB charging",
@@ -171,10 +220,22 @@ pub const COMPONENTS: &[Component] = &[
         Unknown,
     ),
     c(
+        "Sub-microcontroller",
+        "Separate MCU on a UART that keeps the real-time clock; its firmware can be updated. Part unknown",
+        None,
+        Firmware,
+    ),
+    c(
         "Clock backup",
         "Button cell keeps the real-time clock running",
         None,
         Reported,
+    ),
+    c(
+        "Temperature sensors",
+        "Three readings behind the overheat warnings",
+        None,
+        Firmware,
     ),
     c(
         "Lens mount",

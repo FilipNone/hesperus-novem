@@ -807,6 +807,7 @@ fn hardware() {
     for c in spec::COMPONENTS {
         let tag = match c.confidence {
             Confidence::Official => "official",
+            Confidence::Firmware => "firmware",
             Confidence::Reported => "reported",
             Confidence::Unknown => "UNKNOWN",
         };

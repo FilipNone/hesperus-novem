@@ -2,28 +2,39 @@
 
 Status of each block. `novem hw` prints the same list from `crates/novem-s9/src/spec.rs`; keep the two in step.
 
-Confidence levels: **official** means Panasonic documentation says so; **reported** means reviews, teardowns or third-party firmware research say so and it still needs checking on hardware; **unknown** means nobody has published it.
+Confidence levels: **official** means Panasonic documentation says so; **firmware** means the S9's own firmware or its service console says so (device trees, kernel configuration, driver and module names, console output) and it still needs checking on the board; **reported** means reviews, teardowns or third-party firmware research say so and it still needs checking on hardware; **unknown** means nobody has published it.
 
 ## Summary
 
 | Block | What we know | Confidence |
 | --- | --- | --- |
-| SoC | Venus Engine of the "L2 Technology" generation, the same engine as the S5II. Core type, clock and memory map unknown | unknown |
-| DRAM | Size and type unknown | unknown |
-| Boot storage | eMMC, NAND or SPI NOR, unknown | unknown |
+| SoC | Socionext Milbeaut SC2006, the "L2 Technology" Venus Engine shared with the S5II. Four Cortex-A53 cores, GICv3, 24 MHz generic timer. Core clock unknown | firmware |
+| Accelerators | XM6 vision DSP with two channels, VeriSilicon VIP neural network unit, Vivante GPU | firmware |
+| DRAM | Mapped from `0x4_0000_0000`, at least 2.7 GiB in use, four PHYs. Size and type unknown | unknown |
+| Boot storage | Raw NAND on a Cadence controller: 2 KiB pages, 64-byte spare area, 128 KiB blocks. Chip unknown | firmware |
 | Image sensor | 35.6 x 23.8 mm BSI CMOS, 24.2 MP effective (6000 x 4000), 25.3 MP total, 779 phase-detect points, dual native ISO, electronic shutter only | official |
-| Sensor maker | Sony Semiconductor | reported |
+| Image sensor part | Sony IMX410, the only sensor the firmware names | firmware |
 | Stabiliser | 5-axis sensor shift, 5 stops body, 6.5 stops with lens; also dust reduction | official |
+| Motion sensor | Gyro and accelerometer; the driver's name points to Analog Devices | unknown |
 | Body | 126 x 73.9 x 46.7 mm without protrusions | official |
 | Rear LCD | 3.0 inch, 1.84M dots (960 x 640), free-angle, the only display | official |
+| LCD driver | Set up over one of the SoC's clocked serial ports | unknown |
 | Touch | Capacitive touch on the LCD | official |
+| Touch controller | The firmware names only the panel model, `inx2` | unknown |
 | Card slot | One SD, UHS-I and UHS-II | official |
 | USB | Type-C, 10 Gbps, USB-PD charging and power | official |
-| HDMI | Type D, 4:2:2 10-bit monitor-through | official |
+| USB controller | Synopsys DWC3 in the SoC, device mode; Type-C logic on an I3C bus | firmware |
+| HDMI | Type D, 4:2:2 10-bit monitor-through; the transmitter is in the SoC | official / firmware |
 | Audio | Stereo mic, 3.5 mm MIC/LINE input with plug-in power, mono speaker, no headphone socket | official |
+| Audio codec | Probably Cirrus Logic: the firmware calls it CRUS and its registers follow the WM8994 layout | unknown |
 | Wi-Fi | 2.4 GHz STA/AP 802.11b/g/n, 5 GHz STA 802.11a/n/ac, WPA3 | official |
 | Bluetooth | 5.0 LE | official |
+| Wi-Fi/BT chip | Qualcomm Atheros QCA9377: Wi-Fi over SDIO, Bluetooth over a UART | firmware |
 | Battery | DMW-BLK22, 2200 mAh, USB charging | official |
+| Power management | PMIC and charger, parts unknown | unknown |
+| Sub-microcontroller | A separate MCU on a UART that keeps the real-time clock; its firmware can be updated | firmware |
+| Clock backup | Button cell keeps the real-time clock running | reported |
+| Temperature sensors | Three readings behind the overheat warnings | firmware |
 | Lens mount | L-Mount; lenses run ARM Cortex-M firmware | official / reported |
 | Indicators | Charging/network light, self-timer/AF assist light, card access light | official |
 
@@ -36,6 +47,8 @@ From the owner's manual (DVQP3138, "Names of Parts"):
 - Front: lens release button.
 - Mode dial positions, clockwise seen from above: iA, P, A, S, M, Creative Video, S&Q, C1, C2, C3. The order is checked against Panasonic's top-view product photo.
 
+The firmware's key and dial names are shared with other bodies (they include grip dials, ring dials and scene and panorama positions), so they can't settle the S9's own layout. How the SoC reads the keys and dials is still open; the six up/down counters at `0x0E00_4000` may be how it reads the dials.
+
 ## Monitor hinges
 
 The monitor swings out to the left on a vertical hinge at the body's edge, from 0° (closed) to 180° (flat beside the body), where it clicks into place. A second, horizontal hinge turns it through 270°: 180° one way, which takes it from facing the body to facing out when closed, or to facing the subject when swung out, and 90° the other way. Swung out, the turn clicks in where the screen faces the user, between the 180° and the 90°. It can only turn once it has swung out at least 90°, and it can only swing back in while it lies flat, facing out or facing the body. `crates/novem-s9/src/monitor.rs` models this.
@@ -46,9 +59,117 @@ Panasonic's spec sheet only says "free-angle". The angles, the two clicks and th
 
 Kolari Vision's teardown (November 2024) shows a single main PCB reached after removing the rear panel and top plate. The rear panel connects through two ribbon cables and the main board through nine. It doesn't identify the chips. Readable photos of the board are the most useful thing we're missing; see `docs/private-folder.md`.
 
+## SoC
+
+The kernel's device tree names the board `socionext,pvc04v-MC8259-2ND` and the chip `socionext,sc2006`; U-Boot's own tree says `socionext,milbeaut-sc2006b`. The peripheral compatibles carry the Milbeaut M20V name.
+
+There are four Cortex-A53 cores in one cluster. Linux gets only `cpu@3`: the other three are disabled in its device tree and its command line has `nr_cpu=1`. The service console reports three PMUs, so the RTOS that runs the camera application probably owns the other three cores. That RTOS is a µITRON-style kernel.
+
+The interrupt controller is a GICv3. Its node carries a Panasonic `black-list` property that hands every SPI to the RTOS except 185, 186, 189, 192, 194, 197, 306, 312, 315, 321, 385 to 387, and 416 up. Those are the USB, SD host, pin controller and console UART interrupts Linux actually uses.
+
+The generic timer runs at 24 MHz. The timer node has no `clock-frequency`; U-Boot writes 24 MHz to `CNTFRQ_EL0` on entry. The 25 MHz clock in U-Boot's own tree feeds a different timer block. The kernel's tree has fixed clocks of 48, 24, 27 and 196 MHz. Nothing gives the core clock: the CPU nodes have no clocks or operating points, and the application does its own voltage and frequency scaling.
+
+PSCI is version 0.2 over SMC in the kernel's tree. U-Boot itself runs at EL3, and the image has no TF-A or OP-TEE. U-Boot enters the kernel at EL2.
+
+Accelerators, all driven by the application and invisible to Linux:
+
+- An XM6 vision DSP with two channels, register windows at `0x1C00_0000` and `0x1C20_0000`, and a mailbox at `0x1D00_1000`.
+- A VeriSilicon VIP neural network unit (the application identifies it as GCNanoVIP), on SPI 95.
+- A Vivante GPU, run by the galcore driver inside the application.
+
+The image pipeline's power domains include ISP front and back ends, Bayer and YUV compressors, a codec block called Griffon and a video codec called Tiga.
+
+### Memory map
+
+From the kernel's device tree, plus one block the service console dumps. "Off" means disabled in the Linux tree; the RTOS may still use the block.
+
+| Base | Size | Block | Linux |
+| --- | --- | --- | --- |
+| `0x0C84_0000`, `0x0C85_0000` | `0x1000` each | XDMAC DMA controllers | off |
+| `0x0C85_1000` | 3 x `0x1000` | IPCU mailboxes to the RTOS | off |
+| `0x0C86_C000` | `0x1000` | ARM SP805 watchdog | off |
+| `0x0C86_F000` | `0x1000` | Pin controller, second window | on |
+| `0x0D00_0000` | `0x1_0000` | GICv3 distributor | on |
+| `0x0D08_0000` | `0x8_0000` | GICv3 redistributors | on |
+| `0x0D15_1000` | `0x1000` | Pin controller | on |
+| `0x0D15_2000` | `0x3000` | Clock controller | on |
+| `0x0DFF_3000`, `0x0DFF_B000` | `0x1000` each | Always-on domain: external interrupts, pins | off |
+| `0x0DFF_7400`, `0x0E00_7000` | `0x400` each | DesignWare I3C masters; the first has the USB-C logic at address `0x1D` | off |
+| `0x0E00_0000` | `0x20` | Timer | off |
+| `0x0E00_1000` | 3 x `0x400` | 64-bit timers | off |
+| `0x0E00_2000` | 4 x `0x400` | PWM, second windows at `0x0E18_0000` + n x `0x1_0000` | off |
+| `0x0E00_4000` | 6 x `0x20` | Up/down counters | off |
+| `0x0E00_5000` | 3 x `0x400` | I2C at 100 kHz, no devices listed | off |
+| `0x0E10_0000` | 4 x `0x1_0000` | HDMAC DMA controllers | off |
+| `0x0E20_0100` | to `0x0E20_0800` | Audio block, not in the device tree | n/a |
+| `0x0E70_0000` | 8 x `0x10` | USIO UARTs; Linux has `0x0E70_0010` | one on |
+| `0x0F00_0000` | 3 x `0x1000` | SPI | off |
+| `0x14C0_A000`, `0x14C0_D000`, `0x14C0_E000` | `0x80` each | Interconnect QoS | off |
+| `0x1900_0000` | `0x1_0000` | NAND DMA | off |
+| `0x1980_0000` | `0x1_0000` | Cadence NAND controller | off |
+| `0x1981_0000` | `0x400` | eMMC host | off |
+| `0x1983_0000` | `0x4000` | SDHCI 3.0 host, probably the Wi-Fi's SDIO link | on |
+| `0x1984_0000` | `0x4000` | OGMA Ethernet; the S9 has no port | off |
+| `0x1988_0000` | `0x1_0000` | DWC3 USB, glue registers at `0x1BA6_0000` | on |
+| `0x1B00_0000`, `0x1B40_0000` | `0x40_0000` each | PCIe root ports | off |
+| `0x1BA0_0200`, `0x1BB0_0E00` | `0xE00`, `0x80` | Reset controller | on |
+| `0x2000_0000` | `0x1000_0000` | CFI NOR window | off |
+| `0x4_0000_0000` | 4 GiB window | DRAM | |
+| `0x4_0370_0000` | `0xA00_0000` | Linux's memory node, 160 MiB | on |
+| `0x4_AC00_0000` | `0x200` | Header of the memory shared with the RTOS | on |
+
+## Memory
+
+DRAM sits in a 4 GiB window at `0x4_0000_0000`, both in U-Boot's MMU map and in the SoC bus's DMA ranges. Linux gets a 160 MiB slice. The header of the memory shared with the RTOS is at `0x4_AC00_0000`, so at least 2.7 GiB is populated. The 32-bit DMA buses see DRAM at bus address 0, except the bus with the storage controllers, which sees its first 2 GiB at `0x8000_0000`.
+
+The application lists four SDRAM PHYs in two power domains, and its factory screen has a DRAM maker line with Samsung and Micron as the choices. Neither the type nor the size appears anywhere in the image. The console has a memory log that prints the total in megabytes; capturing it would settle the size.
+
+## Boot chain
+
+1. `loader1`, the 128 KiB at the start of flash, is AArch64 DDR PHY training code that loads at `0x0820_0000`.
+2. The boot table at the start of `program` lists the application at `0x4_0F92_6000`, U-Boot at `0x4_0018_0000`, the gzip kernel at `0x4_0020_0000`, the device tree at `0x4_0129_0000`, the two root file systems at the `slram` addresses, and a glyph table at 0.
+3. U-Boot 2019.07 starts at EL3, sets the timer frequency, unzips the kernel to `0x4_0370_0000` and boots it with the device tree. It has no environment storage and no boot delay. It leaves `bootargs` alone but compacts the device tree in place, so the tree in RAM is smaller than the copy in flash.
+4. Linux 4.19.124 starts on one core.
+
+The application has error messages for failing to load Linux and its second root file system, so it may be the application, not `loader1`, that copies the images into DRAM. Nothing confirms the order yet.
+
+## Storage
+
+The flash is raw NAND. The camera's service interface reports 2048-byte pages with 64 spare bytes and 64 pages per 128 KiB block; the first of the six numbers it returns, 1916, isn't explained. The controller is Cadence's at `0x1980_0000`, with 1 KiB ECC sectors. The kernel has a Cadence NAND driver, but the node is disabled, so Linux never touches the flash. The application has its own NAND driver.
+
+The eMMC host and the CFI NOR window in the tree are both disabled. The NAND's chip ID hasn't been read, and the boot area between `0x2_0000` and `0x8_0000` (`loader2` and `loader3`) isn't in any dump yet.
+
+## Linux side
+
+The kernel is 4.19.124, built with Linaro GCC 7.5, and carries its own configuration, which doesn't match the defconfig in Panasonic's source release. The shipping kernel has no Marvell Wi-Fi and no cpufreq, and it does have KGDB over the serial console. It has no sound, thermal, mailbox, TEE or SMMU support.
+
+The root file system is `slram0`; `slram1` is mounted read-only at `/mnt/rfs2`. At boot `finit` loads two inter-CPU drivers, and userspace talks to the RTOS through `/dev/gcdrv`. The application starts the network, media and USB scripts itself.
+
+Wi-Fi is a Qualcomm Atheros QCA9377, run by the qcacld driver over SDIO; the module matches SDIO vendor `0x0271`. The script that brings Wi-Fi up loads the SDHCI driver, which binds only to the host at `0x1983_0000`, so that host is probably the Wi-Fi link and not the card slot. Bluetooth loads AR3K-format firmware for the same chip, and the Bluetooth daemon opens `/dev/ttyUSI0`. Some init scripts still name MediaTek and Broadcom modules that the image doesn't contain; they're left over from older bodies.
+
+The SD card has its own Panasonic driver with two channels, each with UHS-I and UHS-II register windows, exposed as `/dev/sdd0` and `/dev/sdd1`. Panasonic's published device tree has the matching SDHCI 4.0 hosts at `0x1982_0000` and `0x1982_4000`, commented out.
+
+USB is a DWC3 in device mode; the gadget enumerates as `04DA:2372`. A host mode driver and agent exist too.
+
+`finit` opens `/dev/ttyUSI1`, which the shipped device tree doesn't create. Either that path is dead or something patches the tree before Linux starts.
+
+## RTOS side
+
+The application drives everything else, and the device tree doesn't describe any of it.
+
+- Sensor: the ISO gain table is named for the Sony IMX410. The front end handles SLVS-EC, SLVS and MIPI D-PHY, and the SLVS-EC PHY has four lane register sets. The still mode list has 5984 x 4000, 16 pixels short of the published 6000 x 4000 each way.
+- Display: the SoC's display controller drives parallel, MIPI DSI, LVDS and HDMI outputs, and the HDMI transmitter is built in. The LCD's driver chip gets its init tables over a clocked serial port. The captured body reports panel and picture revisions of 0.
+- Audio: the codec register names match the WM8994 family, and the firmware calls the part CRUS. Linux has no sound support.
+- Stabiliser: the accelerometer driver's name ends in "adi".
+- Power: a power IC driver and an ADC that measures the battery voltage. The USB-C logic sits on I3C at address `0x1D`, with a Linux module of its own.
+- Sub-microcontroller: on a UART, keeps the real-time clock, and its firmware can be updated. The kernel has an Epson RX-8025 RTC driver built in but no device for it.
+- Lens: manual focus and zoom go out as LANC-style commands. The physical interface is unknown.
+- Indicators: the firmware names power, self-timer, Wi-Fi and two SD card LEDs.
+- Temperature: three readings, with separate overheat warnings for the body, the lens and Wi-Fi.
+
 ## Firmware side
 
-The S9 firmware's UPD header carries the platform code `MC8259` and has 55 partitions. Compared to the S5II it has a larger `lut_data` partition, no `lut2_data`, `grid_data` or `music`, and an S9-only `dsh_adj` partition. The generation before the S5II (S1, S1H, S5) ran Linux; the S5II generation's images have no kernel or root filesystem partitions. Details in [firmware.md](firmware.md).
+The S9 firmware's UPD header carries the platform code `MC8259` and has 55 partitions. Compared to the S5II it has a larger `lut_data` partition, no `lut2_data`, `grid_data` or `music`, and an S9-only `dsh_adj` partition. The generation before the S5II (S1, S1H, S5) ran Linux; the S5II generation's images have no kernel or root filesystem partitions. The S9 still runs Linux, though: its kernel, device tree and both root file systems sit inside `program`. Details in [firmware.md](firmware.md).
 
 ### Bringing the kernel up
 
@@ -60,6 +181,20 @@ The device tree in the `program` partition leaves `bootargs` without a console, 
 
 With that line the kernel mounts the squashfs root read-only on device 31:0 and starts init. The `bootargs` property is fixed length, so the line has to fit: it is 150 bytes, and a longer one has to drop a disk or shorten `earlycon`.
 
+## Still unknown
+
+| What | What would settle it |
+| --- | --- |
+| DRAM size and type | The console's memory log and the factory screen's DRAM maker line |
+| CPU clock | A live clock dump, or the application's DVFS tables |
+| NAND chip | Its ID, read on the camera |
+| I2C devices and addresses | A sweep with the console's register read commands |
+| Touch controller, LCD driver, gyro, PMIC, codec parts | Board photos |
+| Sub-microcontroller part and UART | The application's UART task, or board photos |
+| Lens interface | A logic analyser on the mount contacts |
+| How keys and dials are read | The key scanning code, or probing the up/down counters on the camera |
+| `loader2` and `loader3` in flash | A service-interface read of `0x2_0000` to `0x8_0000` |
+
 ## Sources
 
 - Panasonic DC-S9 specifications (panasonic.com spec pages) and owner's manual DVQP3138.
@@ -67,3 +202,6 @@ With that line the kernel mounts the squashfs root read-only on device 31:0 and 
 - DPReview, "Panasonic Lumix DC-S9 in-depth review", November 2024 (LCD resolution 960 x 640).
 - Kolari Vision, "Panasonic Lumix S9 Teardown and Disassembly", November 2024.
 - ShaoCI-Hz/lumix-fullframe-reverse on GitHub (CC BY-NC 4.0): UPD format, cross-model partition comparison, lens firmware analysis. We use its published facts, not its code.
+- DC-S9 firmware 2.1: the kernel's and U-Boot's device trees, the kernel's embedded configuration, the root file systems, and names in the application image.
+- Service console captures from a DC-S9 running firmware 2.1: register dumps, the command list, and the NAND geometry from the service interface.
+- Panasonic's open-source release for the DC-S9 (https://ospo.panasonic.com/oss/dsc/DC-S9.html): Linux 4.19.124 and U-Boot 2019.07 sources and configurations.
