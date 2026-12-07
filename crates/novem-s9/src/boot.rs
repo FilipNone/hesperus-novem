@@ -23,6 +23,12 @@ pub const PROGRAM_FLASH_SIZE: u64 = 0x02CC_0000;
 pub const BLOCK: u64 = 512;
 /// Where U-Boot (loader2) is loaded, and where the emulator starts the CPU.
 pub const LOADER2_LOAD: u64 = 0x0004_0018_0000;
+/// Kernel command line that makes the shipped kernel talk to the emulated
+/// hardware. The device tree's own `bootargs` leave the console silent, and
+/// the root filesystem needs the two RAM disks the kernel's `slram` driver
+/// builds. It is exactly as long as the property allows, so a longer line
+/// has to fit by shortening `earlycon` or dropping a disk.
+pub const BRINGUP_CMDLINE: &str = "rdinit=/sbin/finit root=/dev/mtdblock0 slram=slram0,0x4012A0000,+0x00400000,slram1,0x4016A0000,+0x02060000 console=ttyUSI0 earlycon=mlb_usio,0xe700010";
 
 const ENTRY_LEN: usize = 32;
 const MAX_ENTRIES: usize = 64;

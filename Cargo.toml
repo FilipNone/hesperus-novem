@@ -23,11 +23,14 @@ crc32fast = "1.5.6"
 eframe = "0.38.0"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pollster = "1.0.3"
+rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -49,4 +52,8 @@ opt-level = 2
 
 # The GUI cuts its body photos out pixel by pixel at start-up.
 [profile.dev.package.novem-gui]
+opt-level = 2
+
+# Installing a body update decrypts and hashes about 170 MB twice.
+[profile.dev.package.novem-firmware]
 opt-level = 2

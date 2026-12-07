@@ -201,7 +201,19 @@ impl Machine {
         flash: &[u8],
         options: &BootOptions,
     ) -> Result<Vec<LoadedImage>, BootError> {
-        let start = boot::PROGRAM_FLASH_OFFSET as usize;
+        self.boot_from_flash_at(flash, 0, options)
+    }
+
+    /// Boots from a flash image whose first byte sits at flash address `base`.
+    /// A full image starts at 0; a dump that begins at the `program`
+    /// partition starts at `boot::PROGRAM_FLASH_OFFSET`.
+    pub fn boot_from_flash_at(
+        &mut self,
+        flash: &[u8],
+        base: u64,
+        options: &BootOptions,
+    ) -> Result<Vec<LoadedImage>, BootError> {
+        let start = boot::PROGRAM_FLASH_OFFSET.saturating_sub(base) as usize;
         let end = start + boot::PROGRAM_FLASH_SIZE as usize;
         let program = flash.get(start..end).ok_or(BootError::NoTable)?;
         self.boot_from_program_with(program, options)
@@ -231,6 +243,44 @@ impl Machine {
         Ok(loaded)
     }
 
+    /// Steps the CPU once and services whatever is due at the new time.
+    /// `Ok(None)` means there is nothing left to step: no core, or a core
+    /// that shut down. A fault leaves the machine halted.
+    fn step_once(&mut self) -> Result<Option<Cycles>, CpuFault> {
+        let Some(cpu) = self.cpu.as_mut() else {
+            return Ok(None);
+        };
+        let cycles = match cpu.step(&mut self.bus, self.scheduler.now()) {
+            Ok(cycles) => cycles,
+            Err(CpuFault::Shutdown { reason }) => {
+                self.halted = Some(reason);
+                return Ok(None);
+            }
+            Err(fault) => {
+                self.halted = Some(fault.to_string());
+                return Err(fault);
+            }
+        };
+        self.scheduler.advance_by(cycles.max(1));
+        self.drain_events();
+        Ok(Some(cycles))
+    }
+
+    /// Runs at most `count` instructions while the machine is powered, for
+    /// frontends that share the machine with a user interface. Stops early on
+    /// a halt, so a caller can come back for the next slice.
+    pub fn run_slice(&mut self, count: u64) -> Result<(), CpuFault> {
+        if !self.input.power {
+            return Ok(());
+        }
+        for _ in 0..count {
+            if self.step_once()?.is_none() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Steps the CPU a fixed number of instructions, for bring-up tracing.
     pub fn run_instructions(&mut self, count: u64) -> Result<(), CpuFault> {
         const SAMPLE: u64 = 1_000_000;
@@ -250,18 +300,9 @@ impl Machine {
         let mut spin_run = 0u64;
 
         for index in 0..count {
-            let Some(cpu) = self.cpu.as_mut() else {
-                return Ok(());
-            };
-            let cycles = match cpu.step(&mut self.bus, self.scheduler.now()) {
-                Ok(cycles) => cycles,
-                Err(CpuFault::Shutdown { reason }) => {
-                    self.halted = Some(reason);
-                    return Ok(());
-                }
-                Err(fault) => return Err(fault),
-            };
-            self.scheduler.advance_by(cycles.max(1));
+            if self.step_once()?.is_none() {
+                break;
+            }
 
             if index % SAMPLE != 0 || (!want_samples && stop_console.is_none() && spin_limit == 0) {
                 continue;
@@ -408,21 +449,9 @@ impl Machine {
         if !self.input.power || self.halted.is_some() {
             return Ok(());
         }
-        let Some(cpu) = self.cpu.as_mut() else {
-            return Ok(());
-        };
         while self.scheduler.now() < target {
-            let cycles = match cpu.step(&mut self.bus, self.scheduler.now()) {
-                Ok(cycles) => cycles,
-                Err(CpuFault::Shutdown { reason }) => {
-                    self.halted = Some(reason);
-                    return Ok(());
-                }
-                Err(fault) => return Err(fault),
-            };
-            self.scheduler.advance_by(cycles.max(1));
-            while let Some((_, event)) = self.scheduler.pop_due() {
-                Self::handle(&mut self.scheduler, &mut self.frames, self.config, event);
+            if self.step_once()?.is_none() {
+                break;
             }
         }
         Ok(())

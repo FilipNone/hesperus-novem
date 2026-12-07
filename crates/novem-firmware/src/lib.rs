@@ -5,6 +5,7 @@ pub mod aes;
 pub mod entropy;
 pub mod isa;
 pub mod p256;
+pub mod package;
 pub mod plf;
 pub mod upd;
 pub mod update;
@@ -61,6 +62,10 @@ pub enum Error {
         size: u32,
         flash_len: usize,
     },
+    #[error("the archive can't be unpacked: {0}")]
+    Archive(String),
+    #[error("read failed: {0}")]
+    Read(String),
 }
 
 pub(crate) fn read_u32_le(data: &[u8], offset: usize) -> Option<u32> {

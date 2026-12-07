@@ -37,6 +37,7 @@ Done when the emulator prints the camera's boot log.
 - Model the display controller and LCD panel so the firmware's own UI appears.
 - Model the touch controller and the button/dial inputs as the firmware reads them.
 - Real-time clock, power management chip, battery gauge.
+- SD card controller, backed by the GUI's card folder, so MENU > Setup > Firmware Version > Firmware Update reads the update from it.
 
 Done when the camera reaches its live-view screen (with no image) and the menus work.
 

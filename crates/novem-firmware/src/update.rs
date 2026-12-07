@@ -67,6 +67,45 @@ pub struct ApplyReport {
     pub signature_ok: bool,
 }
 
+/// The two passes of [`apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Decrypting and hashing every partition. Nothing is written yet.
+    Checking,
+    /// Writing the checked plaintext into the flash image.
+    Writing,
+}
+
+/// How far [`apply_with_progress`] has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress<'a> {
+    pub stage: Stage,
+    /// The partition being worked on.
+    pub partition: &'a str,
+    /// Plaintext bytes this stage has been through, out of `total`.
+    pub done: u64,
+    pub total: u64,
+}
+
+impl Progress<'_> {
+    /// The whole job from 0 to 1: checking is the first half, writing the
+    /// second.
+    pub fn fraction(&self) -> f32 {
+        let stage = if self.total == 0 {
+            1.0
+        } else {
+            self.done as f32 / self.total as f32
+        };
+        match self.stage {
+            Stage::Checking => stage / 2.0,
+            Stage::Writing => 0.5 + stage / 2.0,
+        }
+    }
+}
+
+/// Plaintext bytes between two progress reports.
+const PROGRESS_STEP: u64 = 1 << 20;
+
 /// SHA-256 of the signed region.
 pub fn signed_digest(image: &Image) -> Result<[u8; 32], Error> {
     let region = image
@@ -134,6 +173,17 @@ pub fn apply(
     options: &UpdateOptions,
     flash: &mut [u8],
 ) -> Result<ApplyReport, Error> {
+    apply_with_progress(image, options, flash, |_| {})
+}
+
+/// [`apply`], calling `progress` at the start of every partition and about
+/// once a megabyte inside it.
+pub fn apply_with_progress(
+    image: &Image,
+    options: &UpdateOptions,
+    flash: &mut [u8],
+    mut progress: impl FnMut(Progress<'_>),
+) -> Result<ApplyReport, Error> {
     let crc = image.inner_crc32();
     if crc != image.header.checksum {
         return Err(Error::BadCrc {
@@ -157,6 +207,8 @@ pub fn apply(
         .filter(|partition| partition.size > 0)
         .collect();
 
+    let total: u64 = written.iter().map(|p| u64::from(p.size)).sum();
+    let mut done = 0;
     let mut partitions = Vec::with_capacity(written.len());
     for partition in &written {
         let dest = partition.dest_range();
@@ -169,7 +221,13 @@ pub fn apply(
             });
         }
         let mut hasher = Sha256::new();
-        visit_plaintext(image, partition, &options.key, |bytes| hasher.update(bytes))?;
+        let mut meter = Meter::new(Stage::Checking, &partition.name, done, total);
+        meter.report(&mut progress);
+        visit_plaintext(image, partition, &options.key, |bytes| {
+            hasher.update(bytes);
+            meter.advance(bytes.len(), &mut progress);
+        })?;
+        done = meter.done();
         let digest_ok = hasher.finalize().as_slice() == partition.digest;
         if options.verify_digests && !digest_ok {
             return Err(Error::DigestMismatch {
@@ -185,19 +243,73 @@ pub fn apply(
         });
     }
 
+    done = 0;
     for partition in &written {
         let mut cursor = partition.dest_range().start;
+        let mut meter = Meter::new(Stage::Writing, &partition.name, done, total);
+        meter.report(&mut progress);
         visit_plaintext(image, partition, &options.key, |bytes| {
             flash[cursor..cursor + bytes.len()].copy_from_slice(bytes);
             cursor += bytes.len();
+            meter.advance(bytes.len(), &mut progress);
         })?;
+        done = meter.done();
     }
+    progress(Progress {
+        stage: Stage::Writing,
+        partition: "",
+        done: total,
+        total,
+    });
 
     Ok(ApplyReport {
         partitions,
         signature_checked: options.verify_signature,
         signature_ok,
     })
+}
+
+/// Counts the bytes of one partition and reports every `PROGRESS_STEP`.
+struct Meter<'a> {
+    stage: Stage,
+    partition: &'a str,
+    done: u64,
+    total: u64,
+    pending: u64,
+}
+
+impl<'a> Meter<'a> {
+    fn new(stage: Stage, partition: &'a str, done: u64, total: u64) -> Self {
+        Self {
+            stage,
+            partition,
+            done,
+            total,
+            pending: 0,
+        }
+    }
+
+    fn advance(&mut self, bytes: usize, progress: &mut impl FnMut(Progress<'_>)) {
+        self.pending += bytes as u64;
+        if self.pending >= PROGRESS_STEP {
+            self.done += self.pending;
+            self.pending = 0;
+            self.report(progress);
+        }
+    }
+
+    fn report(&self, progress: &mut impl FnMut(Progress<'_>)) {
+        progress(Progress {
+            stage: self.stage,
+            partition: self.partition,
+            done: self.done,
+            total: self.total,
+        });
+    }
+
+    fn done(&self) -> u64 {
+        self.done + self.pending
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +443,33 @@ mod tests {
         // Nothing else was touched.
         assert!(flash[4096..0x80000].iter().all(|&b| b == 0xFF));
         assert!(flash[0x100400..].iter().all(|&b| b == 0xFF));
+    }
+
+    #[test]
+    fn progress_checks_everything_before_writing_anything() {
+        let (data, public_key) = signed_image();
+        let image = Image::parse(&data).unwrap();
+        let mut flash = vec![0xFFu8; 0x300000];
+        let mut seen = Vec::new();
+        apply_with_progress(&image, &options(public_key), &mut flash, |p| {
+            seen.push((
+                p.stage,
+                p.partition.to_owned(),
+                p.done,
+                p.total,
+                p.fraction(),
+            ));
+        })
+        .unwrap();
+        let total = 4096 + 8192 + 1024;
+        assert!(seen.iter().all(|s| s.3 == total));
+        let first_write = seen.iter().position(|s| s.0 == Stage::Writing).unwrap();
+        assert!(seen[..first_write].iter().all(|s| s.0 == Stage::Checking));
+        let names: Vec<_> = seen[..first_write].iter().map(|s| s.1.as_str()).collect();
+        assert_eq!(names, ["loader1", "program", "lut_data"]);
+        assert!(seen.windows(2).all(|w| w[0].4 <= w[1].4), "never goes back");
+        assert_eq!(seen.first().unwrap().4, 0.0);
+        assert_eq!(seen.last().unwrap().4, 1.0);
     }
 
     #[test]

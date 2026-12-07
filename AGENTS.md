@@ -33,6 +33,7 @@ cargo run -p novem-gui
 cargo run -p novem-cli -- private
 cargo test -p novem-gui --release -- --ignored snapshots   # renders the GUI to target/snapshots; needs private/photos
 cargo test -p novem-gui --release -- --ignored showcase    # README images in docs/images; plain drawing, no photos
+cargo test -p novem-gui --release -- --ignored install_snapshots   # install card and SD card panel to target/snapshots
 ```
 
 ## Where things live

@@ -21,11 +21,27 @@ novem-cli ─┘             └─> novem-firmware
 
 `novem-s9` is the DC-S9 itself. `spec` holds published facts and the component inventory, `controls` models every button and dial on the body, `monitor` models the free-angle monitor's two hinges and how they block each other, `machine` wires bus, CPU, scheduler, input and LCD together, and `private` knows the layout of the `private/` folder.
 
-The frontends only turn user input into `InputEvent`s and draw `Machine::lcd()`.
+The frontends turn user input into `InputEvent`s and draw what the machine publishes. The CLI steps the machine itself. The GUI hands the machine to an emulation thread and only reads what that thread publishes, so a slow boot never freezes the window.
 
 The GUI shows the rear view above the top view at one scale, with the x axis shared. Positions come from Panasonic's product photos, measured in pixels and converted to millimetres (`crates/novem-gui/src/camera/geom.rs`). When the photos are in `private/photos`, the GUI draws the body from them and moves only the parts that move: buttons, dials, the power lever and the monitor, which is a 3D panel projected into both views. Without the photos it draws a plain body from the same measurements.
 
-`cargo test -p novem-gui --release -- --ignored snapshots` renders the GUI on the CPU into `target/snapshots`, in each monitor pose. In the poses the photos show (monitor closed, and swung out flat), the rendering matches the photos except where the logos were removed. `cargo test -p novem-gui --release -- --ignored showcase` renders the plain body into `docs/images` for the README; it doesn't need the photos.
+`cargo test -p novem-gui --release -- --ignored snapshots` renders the GUI on the CPU into `target/snapshots`, in each monitor pose. In the poses the photos show (monitor closed, and swung out flat), the rendering matches the photos except where the logos were removed. `cargo test -p novem-gui --release -- --ignored showcase` renders the plain body into `docs/images` for the README; it doesn't need the photos. `cargo test -p novem-gui --release -- --ignored firmware_boot` boots a real image through the whole GUI and writes the result to `target/snapshots`. It boots what `NOVEM_FIRMWARE` points at, a flash image or a `program` partition, or else whatever the GUI would find in `private/`, and is skipped when there's nothing.
+
+## Booting firmware in the window
+
+With an image given on the command line or found in `private/camera`, `private/dumps/flash` or `private/extracted`, the GUI loads it, powers the camera on and starts the emulator thread. `crates/novem-gui/src/firmware.rs` tries the two layouts we know how to boot, a raw flash image and a standalone `program` partition, and reports which one it used in the panel. A file with no boot table where the flash layout puts one is tried again as a partition, because a dump read off the board often starts at the partition.
+
+The thread owns the machine outright. Input arrives on a channel and everything drawn comes from a snapshot the thread refreshes thirty times a second: machine status, the LCD and the serial console. The window keeps its own copy of the input state, so drawing the body never waits for the machine.
+
+The device tree's own `bootargs` leave the kernel's console silent, so the GUI patches in `novem_s9::boot::BRINGUP_CMDLINE` unless `--cmdline` says otherwise. That line also names the two RAM disks the root filesystem needs.
+
+## Installing firmware and the SD card
+
+`novem_s9::install` and `novem_s9::card` hold the logic; the GUI only runs them. With nothing to boot, `crates/novem-gui/src/setup.rs` covers the camera with an install card and blocks the mouse from reaching it. A dropped or chosen file goes to a worker thread, which unpacks it, finds the keys, installs and reports each partition as it goes. The window then boots `private/camera/flash.bin` and turns the camera on, like the real camera after an update. Once firmware runs, a drop goes onto the SD card instead (`crates/novem-gui/src/app/storage.rs`). File dialogs come from the desktop through `rfd`, on their own thread so the window keeps drawing.
+
+On Wayland, winit 0.30, which eframe 0.38 uses, doesn't deliver dropped files, so the Choose file buttons are the way in there. Dropping works on X11, Windows and macOS.
+
+`cargo test -p novem-gui --release -- --ignored install_snapshots` renders the install card in each state, and the SD card in the panel, into `target/snapshots`. `real_install` (GUI) and `real_update` (`novem-s9`) run the whole install on Panasonic's download: set `NOVEM_UPDATE` to the ZIP and `NOVEM_KEYS` to the key file or folder. Without them both tests are skipped.
 
 ## A frame
 
@@ -35,6 +51,8 @@ The GUI shows the rear view above the top view at one scale, with the x axis sha
 2. Fire any events left in the frame, such as vblank.
 3. With no CPU attached, draw the test screen: colour bars, touch crosshair, and shutter state bars.
 4. On a CPU fault, the machine halts and reports why. Turning the power off and on clears it.
+
+`Machine::run_slice` does the same work a bounded number of instructions at a time instead of a whole frame, for frontends that share the machine with a user interface. It stops early on a halt, so the caller can come back for the next slice.
 
 The CPU clock is a placeholder (1 GHz) until the real SoC clock is known.
 

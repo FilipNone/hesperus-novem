@@ -2,9 +2,11 @@
 // Copyright (C) 2026 Novem contributors
 
 pub mod boot;
+pub mod card;
 pub mod controls;
 pub mod devices;
 pub mod fdt;
+pub mod install;
 pub mod machine;
 pub mod monitor;
 pub mod private;

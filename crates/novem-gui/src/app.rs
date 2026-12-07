@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Novem contributors
 
+mod storage;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Ui, pos2, vec2,
 };
 use novem_core::Framebuffer;
-use novem_s9::{Button, InputEvent, Machine, Monitor, ShutterStage, private};
+use novem_s9::{
+    Button, InputEvent, InputState, Machine, Monitor, RunState, ShutterStage, Status, private,
+};
 
+use self::storage::Storage;
 use crate::camera::{Camera, Pointer, Scene};
+use crate::firmware::{self, LoadError, Request};
 use crate::keymap::{self, Action, Keys};
 use crate::panel::{self, LogEntry};
 
@@ -26,9 +37,168 @@ const MARGIN: f32 = 16.0;
 const MONITOR_SPEED: f32 = 300.0;
 /// Presets the M key steps through.
 const PRESETS: [Monitor; 4] = [Monitor::OUT, Monitor::SIDE, Monitor::FRONT, Monitor::STOWED];
+/// Instructions the emulator runs before it looks at its input queue again.
+const SLICE: u64 = 50_000;
+/// How long the emulator naps while there is nothing to run.
+const IDLE: Duration = Duration::from_millis(8);
+/// How often the emulator refreshes what the window draws.
+const REFRESH: Duration = Duration::from_millis(33);
+/// Serial output kept in memory.
+const CONSOLE_BYTES: usize = 128 * 1024;
+/// Lines of serial output drawn in the panel.
+const CONSOLE_LINES: usize = 200;
+
+/// Everything the window draws from. The emulation thread refreshes it a few
+/// times a second, so the window never waits for the machine.
+#[derive(Debug)]
+struct Published {
+    status: Status,
+    lcd: Arc<Vec<u8>>,
+    lcd_size: [usize; 2],
+    console: String,
+    /// The last lines of `console`, which is what the panel has room for.
+    console_view: String,
+    /// Bumped whenever the console changes, so the window knows to copy it.
+    revision: u64,
+}
+
+/// The emulator, running beside the window so a slow boot never freezes it.
+/// It owns the machine outright: input arrives on a channel and everything
+/// drawn comes from `published`.
+#[derive(Debug)]
+struct Emulation {
+    events: Sender<InputEvent>,
+    published: Arc<Mutex<Published>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Emulation {
+    fn spawn(mut machine: Machine) -> Self {
+        let (events, inbox) = channel();
+        let published = Arc::new(Mutex::new(Published {
+            status: machine.status(),
+            lcd: Arc::new(machine.lcd().as_bytes().to_vec()),
+            lcd_size: [machine.lcd().width(), machine.lcd().height()],
+            console: String::new(),
+            console_view: String::new(),
+            revision: 0,
+        }));
+        let shared = Arc::clone(&published);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("novem-emulation".to_owned())
+            .spawn(move || emulate(&mut machine, &inbox, &shared, &flag))
+            .expect("emulation thread");
+        Self {
+            events,
+            published,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for Emulation {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn emulate(
+    machine: &mut Machine,
+    inbox: &Receiver<InputEvent>,
+    published: &Arc<Mutex<Published>>,
+    stop: &AtomicBool,
+) {
+    let mut refreshed = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        for event in inbox.try_iter() {
+            if matches!(event, InputEvent::Power(true)) {
+                let mut out = published.lock().expect("published");
+                out.console.clear();
+                out.console_view.clear();
+                out.revision += 1;
+            }
+            machine.send(event);
+        }
+        if machine.input().power && matches!(machine.run_state(), RunState::Running) {
+            let _ = machine.run_slice(SLICE);
+        } else {
+            thread::sleep(IDLE);
+        }
+        if refreshed.elapsed() >= REFRESH {
+            refresh(machine, published);
+            refreshed = Instant::now();
+        }
+    }
+}
+
+fn refresh(machine: &mut Machine, published: &Arc<Mutex<Published>>) {
+    let bytes = machine.console().lock().expect("console").take();
+    let status = machine.status();
+    let lcd = Arc::new(machine.lcd().as_bytes().to_vec());
+    let mut out = published.lock().expect("published");
+    if !bytes.is_empty() {
+        out.console.push_str(&String::from_utf8_lossy(&bytes));
+        trim(&mut out.console);
+        out.console_view = tail(&out.console);
+        out.revision += 1;
+    }
+    out.status = status;
+    out.lcd = lcd;
+}
+
+/// Drops the oldest output once the buffer is full, cutting at a line end.
+fn trim(text: &mut String) {
+    if text.len() <= CONSOLE_BYTES {
+        return;
+    }
+    let mut cut = text.len() - CONSOLE_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    cut = text[cut..].find('\n').map_or(cut, |at| cut + at + 1);
+    text.drain(..cut);
+}
+
+fn tail(text: &str) -> String {
+    text.lines()
+        .rev()
+        .take(CONSOLE_LINES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Who drives the machine.
+#[derive(Debug)]
+enum Core {
+    /// No firmware: the window steps the machine itself.
+    Idle(Box<Machine>),
+    /// Firmware: the emulation thread owns the machine.
+    Running(Emulation),
+}
 
 pub struct NovemApp {
-    machine: Machine,
+    core: Core,
+    /// Mirror of the machine's input, so the body is drawn without waiting
+    /// for the emulation thread.
+    input: InputState,
+    console: String,
+    console_view: String,
+    console_bottom: f32,
+    revision: u64,
+    firmware: Option<String>,
+    firmware_error: Option<String>,
+    /// Firmware installs and the SD card.
+    storage: Storage,
     screen: TextureHandle,
     camera: Camera,
     log: VecDeque<LogEntry>,
@@ -45,18 +215,26 @@ pub struct NovemApp {
 impl fmt::Debug for NovemApp {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NovemApp")
-            .field("machine", &self.machine)
+            .field("input", &self.input)
             .field("camera", &self.camera)
             .field("log", &self.log.len())
             .field("mode_steps", &self.mode_steps)
             .field("monitor_goal", &self.monitor_goal)
+            .field("firmware", &self.firmware)
+            .field("firmware_error", &self.firmware_error)
+            .field("emulating", &matches!(self.core, Core::Running(_)))
             .finish_non_exhaustive()
     }
 }
 
 impl NovemApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        Self::with_camera(&cc.egui_ctx, Camera::new(private_dir()))
+    pub fn new(cc: &eframe::CreationContext<'_>, request: &Request) -> Self {
+        let root = private_dir();
+        let mut app = Self::with_camera(&cc.egui_ctx, Camera::new(root.clone()));
+        app.storage = Storage::new(root);
+        app.storage.cmdline.clone_from(&request.cmdline);
+        app.boot(request);
+        app
     }
 
     fn with_camera(ctx: &egui::Context, camera: Camera) -> Self {
@@ -67,9 +245,18 @@ impl NovemApp {
             lcd_image(machine.lcd()),
             TextureOptions::LINEAR,
         );
-        let mode_steps = machine.input().mode_dial.index() as i64;
+        let input = machine.input().clone();
+        let mode_steps = input.mode_dial.index() as i64;
         Self {
-            machine,
+            core: Core::Idle(Box::new(machine)),
+            input,
+            console: String::new(),
+            console_view: String::new(),
+            console_bottom: 0.0,
+            revision: 0,
+            firmware: None,
+            firmware_error: None,
+            storage: Storage::default(),
             screen,
             camera,
             log: VecDeque::with_capacity(LOG_LEN),
@@ -81,10 +268,66 @@ impl NovemApp {
         }
     }
 
+    /// Loads the firmware, hands the machine to the emulation thread and
+    /// powers the camera on. A failure leaves the machine on its test screen
+    /// and says why in the panel; no firmware at all brings up the install
+    /// card instead.
+    fn boot(&mut self, request: &Request) {
+        if !matches!(self.core, Core::Idle(_)) {
+            return;
+        }
+        // Booting starts from power off, so the lever shows the camera
+        // coming on.
+        if self.input.power {
+            self.send(InputEvent::Power(false), 0.0);
+        }
+        let Core::Idle(mut machine) = std::mem::replace(&mut self.core, Core::Idle(Box::default()))
+        else {
+            return;
+        };
+        match firmware::load(&mut machine, request, self.storage.root.as_deref()) {
+            Ok(loaded) => {
+                self.firmware = Some(loaded.describe());
+                self.storage.installed = loaded.installed.is_some();
+                self.core = Core::Running(Emulation::spawn(*machine));
+                self.send(InputEvent::Power(true), 0.0);
+            }
+            Err(LoadError::Missing) => self.core = Core::Idle(machine),
+            Err(error) => {
+                self.core = Core::Idle(machine);
+                self.firmware_error = Some(error.to_string());
+                // An install that doesn't start can still be removed.
+                self.storage.installed = self
+                    .storage
+                    .files()
+                    .is_some_and(|files| files.flash().is_file());
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        match &self.core {
+            Core::Idle(machine) => machine.status(),
+            Core::Running(emu) => emu.published.lock().expect("published").status.clone(),
+        }
+    }
+
     fn send(&mut self, event: InputEvent, now: f64) {
-        self.machine.send(event);
+        if !self.input.apply(event) {
+            return;
+        }
+        if matches!(event, InputEvent::Power(true)) {
+            self.console.clear();
+            self.console_view.clear();
+        }
+        match &mut self.core {
+            Core::Idle(machine) => machine.send(event),
+            Core::Running(emu) => {
+                let _ = emu.events.send(event);
+            }
+        }
         let entry = LogEntry {
-            frame: self.machine.status().frames,
+            frame: self.status().frames,
             time: now,
             event,
         };
@@ -103,16 +346,15 @@ impl NovemApp {
     }
 
     fn tap(&mut self, action: Action, now: f64) {
-        let input = self.machine.input();
         let event = match action {
             Action::Rotate(dial, detents) => InputEvent::Rotate { dial, detents },
             Action::Mode(steps) => {
                 self.mode_steps += i64::from(steps);
-                InputEvent::ModeDial(input.mode_dial.turned(steps))
+                InputEvent::ModeDial(self.input.mode_dial.turned(steps))
             }
-            Action::Power => InputEvent::Power(!input.power),
+            Action::Power => InputEvent::Power(!self.input.power),
             Action::Monitor => {
-                self.monitor_goal = Some(next_preset(input.monitor));
+                self.monitor_goal = Some(next_preset(self.input.monitor));
                 return;
             }
             Action::Hold(_) | Action::Shutter(_) => return,
@@ -128,7 +370,7 @@ impl NovemApp {
         }
         for button in Button::ALL {
             let want = pointer.held.contains(&button) || keys.holds(button);
-            if want != self.machine.input().is_pressed(button) {
+            if want != self.input.is_pressed(button) {
                 let event = if want {
                     InputEvent::Press(button)
                 } else {
@@ -141,18 +383,18 @@ impl NovemApp {
         // A quick click is over within one GUI frame, so play it back as
         // half, full, release on consecutive frames.
         if pointer.shutter_click {
-            if self.machine.input().shutter < ShutterStage::Half {
+            if self.input.shutter < ShutterStage::Half {
                 self.shutter_pulse.push_back(ShutterStage::Half);
             }
             self.shutter_pulse.push_back(ShutterStage::Full);
         }
         let forced = self.shutter_pulse.pop_front().unwrap_or_default();
         let stage = pointer.shutter.max(keys.shutter()).max(forced);
-        if stage != self.machine.input().shutter {
+        if stage != self.input.shutter {
             self.send(InputEvent::Shutter(stage), now);
         }
 
-        if pointer.touch != self.machine.input().touch {
+        if pointer.touch != self.input.touch {
             let event = match pointer.touch {
                 Some((x, y)) => InputEvent::Touch { x, y },
                 None => InputEvent::TouchRelease,
@@ -161,7 +403,7 @@ impl NovemApp {
         }
 
         if pointer.flip {
-            let m = self.machine.input().monitor;
+            let m = self.input.monitor;
             self.monitor_goal = Some(if m.swing() < Monitor::CLEARANCE {
                 Monitor::SIDE
             } else {
@@ -170,7 +412,7 @@ impl NovemApp {
         }
         if let Some(pose) = pointer.monitor {
             self.monitor_goal = None;
-            if pose != self.machine.input().monitor {
+            if pose != self.input.monitor {
                 self.send(InputEvent::Monitor(pose), now);
             }
         }
@@ -182,7 +424,7 @@ impl NovemApp {
         let Some(goal) = self.monitor_goal else {
             return;
         };
-        let m = self.machine.input().monitor;
+        let m = self.input.monitor;
         let turned = (m.turn() - goal.turn()).abs() < 0.5;
         let swing_to = if turned {
             goal.swing()
@@ -210,9 +452,9 @@ impl NovemApp {
         let dt = self.last_time.map_or(0.0, |t| (now - t) as f32).min(0.1);
         self.last_time = Some(now);
         let screen = self.screen.id();
-        let input = self.machine.input().clone();
-        let run_state = self.machine.run_state();
-        let pointer = self.camera.ui(
+        let input = self.input.clone();
+        let run_state = self.status().run_state;
+        let mut pointer = self.camera.ui(
             ui,
             area.shrink(MARGIN),
             &Scene {
@@ -222,13 +464,44 @@ impl NovemApp {
                 mode_steps: self.mode_steps,
             },
         );
-        // After the camera, so it sits on top of the camera's drag area.
+        // The install card covers the camera, so neither the mouse nor the
+        // keyboard reaches it.
+        let covered = self.setup_visible();
+        let no_keys = Keys::default();
+        if covered {
+            pointer = Pointer::default();
+        }
+        // After the camera, so these sit on top of the camera's drag area.
+        self.draw_storage(ui, area, now);
         self.panel_toggle(ui, area);
-        self.sync(keys, &pointer, now);
+        self.sync(if covered { &no_keys } else { keys }, &pointer, now);
         self.advance_monitor(dt, now);
-        let _ = self.machine.run_frame();
-        self.screen
-            .set(lcd_image(self.machine.lcd()), TextureOptions::LINEAR);
+        let image = match &mut self.core {
+            Core::Idle(machine) => {
+                let _ = machine.run_frame();
+                lcd_image(machine.lcd())
+            }
+            Core::Running(emu) => {
+                let out = emu.published.lock().expect("published");
+                ColorImage::from_rgba_unmultiplied(out.lcd_size, &out.lcd[..])
+            }
+        };
+        self.screen.set(image, TextureOptions::LINEAR);
+    }
+
+    /// Copies the firmware's serial output across when the emulator has more
+    /// of it than the panel last saw.
+    fn sync_console(&mut self) {
+        let Core::Running(emu) = &self.core else {
+            return;
+        };
+        let out = emu.published.lock().expect("published");
+        if out.revision == self.revision {
+            return;
+        }
+        self.revision = out.revision;
+        self.console.clone_from(&out.console);
+        self.console_view.clone_from(&out.console_view);
     }
 
     fn panel_toggle(&mut self, ui: &Ui, area: Rect) {
@@ -263,32 +536,67 @@ impl NovemApp {
 }
 
 impl eframe::App for NovemApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        self.frame(ui);
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.frame(ui, Some(frame));
     }
 }
 
 impl NovemApp {
-    fn frame(&mut self, ui: &mut Ui) {
+    /// One frame. `parent` is the window, for dialogs to sit over; tests
+    /// have none.
+    fn frame(&mut self, ui: &mut Ui, parent: Option<&eframe::Frame>) {
         let keys = ui.input(keymap::read);
         let now = ui.input(|i| i.time);
-        let status = self.machine.status();
+        let dropped: Vec<PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_owned())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.take_files(dropped, now);
+        }
+        self.tend_storage(parent, now);
+        self.sync_console();
+        let status = self.status();
         let mut open = self.panel_open;
         let note = self.camera.skin_note().map(str::to_owned);
-        egui::Panel::right("novem-machine-panel")
+        let install_shown = self.setup_visible();
+        let running = matches!(self.core, Core::Running(_));
+        let asks = egui::Panel::right("novem-machine-panel")
             .resizable(true)
-            .default_size(260.0)
-            .size_range(220.0..=420.0)
+            .default_size(320.0)
+            .size_range(240.0..=560.0)
             .show_collapsible(ui, &mut open, |ui| {
                 panel::show(
                     ui,
-                    &status,
-                    self.machine.input(),
-                    &self.log,
-                    now,
-                    note.as_deref(),
-                );
+                    panel::View {
+                        status: &status,
+                        input: &self.input,
+                        log: &self.log,
+                        now,
+                        photos: note.as_deref(),
+                        console: &mut self.console_view,
+                        console_bottom: &mut self.console_bottom,
+                        firmware: self.firmware.as_deref(),
+                        firmware_error: self.firmware_error.as_deref(),
+                        installed: self.storage.installed,
+                        install_shown,
+                        confirm_remove: self.storage.confirm_remove,
+                        // The card is for updating firmware that's already
+                        // in; before that, the install card is the way in.
+                        card: if running {
+                            self.storage.card_view()
+                        } else {
+                            None
+                        },
+                    },
+                )
             });
+        if let Some(asks) = asks.map(|shown| shown.inner) {
+            self.storage.asks.extend(asks);
+        }
         self.panel_open = open;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BACKDROP))
@@ -297,13 +605,17 @@ impl NovemApp {
     }
 }
 
-/// `NOVEM_PRIVATE`, or the `private/` folder of the checkout we run in.
+/// `NOVEM_PRIVATE`, else the `private/` folder of the checkout we run in,
+/// else the per-user data folder, so an installed build has somewhere to put
+/// the firmware it installs.
 fn private_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("NOVEM_PRIVATE") {
         return Some(PathBuf::from(dir));
     }
-    let cwd = std::env::current_dir().ok()?;
-    private::find_root(&cwd)
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| private::find_root(&cwd))
+        .or_else(private::user_root)
 }
 
 /// The preset after the one the monitor is closest to.
@@ -343,6 +655,7 @@ mod tests {
             let ctx = Context::default();
             let mut app = NovemApp::with_camera(&ctx, Camera::plain());
             app.panel_open = false;
+            app.storage.setup.dismissed = true;
             let mut rig = Self { ctx, app, frame: 0 };
             rig.step(vec![]);
             rig
@@ -357,7 +670,7 @@ mod tests {
                 ..Default::default()
             };
             let app = &mut self.app;
-            let mut output = self.ctx.run_ui(input, |ui| app.frame(ui));
+            let mut output = self.ctx.run_ui(input, |ui| app.frame(ui, None));
             output.textures_delta.clear();
         }
 
@@ -401,8 +714,8 @@ mod tests {
             self.mouse(to, false);
         }
 
-        fn input(&self) -> &novem_s9::InputState {
-            self.app.machine.input()
+        fn input(&self) -> &InputState {
+            &self.app.input
         }
 
         fn shutter_log(&self) -> Vec<ShutterStage> {
@@ -615,6 +928,477 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_firmware_image_is_reported_and_leaves_the_camera_off() {
+        let ctx = Context::default();
+        let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+        app.boot(&Request {
+            flash: Some(PathBuf::from("/nonexistent/flash.bin")),
+            ..Request::default()
+        });
+        assert!(app.firmware_error.is_some());
+        assert!(app.firmware.is_none());
+        assert!(
+            matches!(app.core, Core::Idle(_)),
+            "nothing to emulate without an image"
+        );
+        assert!(!app.input.power);
+    }
+
+    #[test]
+    fn powering_on_starts_the_console_from_scratch() {
+        let mut rig = Rig::new();
+        rig.app.console = "stale".to_owned();
+        rig.app.console_view = "stale".to_owned();
+        rig.key(Key::O, true);
+        rig.key(Key::O, false);
+        assert!(rig.input().power);
+        assert!(rig.app.console.is_empty());
+    }
+
+    mod storage {
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use eframe::egui::DroppedFile;
+        use novem_firmware::upd::{Builder, TYPE_ENCRYPTED, TYPE_VERBATIM};
+
+        use super::*;
+        use crate::setup::Stage;
+
+        /// Made up for these tests. Not from any camera.
+        const KEY: [u8; 16] = *b"novem-gui-test-k";
+
+        #[derive(Debug)]
+        struct Dropped(PathBuf);
+
+        impl DroppedFile for Dropped {
+            fn path(&self) -> &Path {
+                &self.0
+            }
+
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                std::fs::read(&self.0).map_err(|error| error.to_string())
+            }
+        }
+
+        fn s9_update(kind: u32) -> Vec<u8> {
+            Builder::new(novem_s9::spec::PLATFORM_CODE)
+                .key(KEY)
+                .partition_at("program", kind, 0x80000, vec![0x22; 4096])
+                .build()
+        }
+
+        fn zipped(name: &str, data: &[u8]) -> Vec<u8> {
+            use std::io::Write;
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            writer
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(data).unwrap();
+            writer.finish().unwrap().into_inner()
+        }
+
+        fn rig(root: &Path) -> Rig {
+            let ctx = Context::default();
+            let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+            app.storage = Storage::new(Some(root.to_owned()));
+            let mut rig = Rig { ctx, app, frame: 0 };
+            rig.step(vec![]);
+            rig
+        }
+
+        impl Rig {
+            fn drop_files(&mut self, paths: &[PathBuf]) {
+                self.frame += 1;
+                let input = RawInput {
+                    screen_rect: Some(SCREEN),
+                    time: Some(f64::from(self.frame) / 60.0),
+                    dropped_files: paths
+                        .iter()
+                        .map(|p| Arc::new(Dropped(p.clone())) as _)
+                        .collect(),
+                    ..Default::default()
+                };
+                let app = &mut self.app;
+                let mut output = self.ctx.run_ui(input, |ui| app.frame(ui, None));
+                output.textures_delta.clear();
+            }
+
+            fn until(&mut self, what: &str, done: impl Fn(&NovemApp) -> bool) {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !done(&self.app) {
+                    assert!(Instant::now() < deadline, "never {what}");
+                    self.step(vec![]);
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+
+        #[test]
+        fn an_empty_camera_asks_for_firmware_and_ignores_the_camera_controls() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig(dir.path());
+            assert!(rig.app.setup_visible());
+            let lever = rig.at(Control::Power);
+            rig.mouse(lever, true);
+            rig.mouse(lever, false);
+            rig.key(Key::O, true);
+            rig.key(Key::O, false);
+            assert!(!rig.input().power, "the card covers the camera");
+
+            rig.app.storage.setup.dismissed = true;
+            rig.key(Key::O, true);
+            rig.key(Key::O, false);
+            assert!(rig.input().power, "Not now hands the camera back");
+        }
+
+        #[test]
+        fn a_new_download_while_waiting_for_a_key_starts_over() {
+            let dir = tempfile::tempdir().unwrap();
+            let locked = dir.path().join("S9___V21.bin");
+            std::fs::write(&locked, s9_update(TYPE_ENCRYPTED)).unwrap();
+            let open = dir.path().join("S9___V22.zip");
+            let bin = s9_update(TYPE_VERBATIM);
+            std::fs::write(&open, zipped("S9___V22.bin", &bin)).unwrap();
+
+            let mut rig = rig(dir.path());
+            rig.drop_files(&[locked]);
+            rig.until("asked for the key", |app| {
+                matches!(app.storage.setup.stage, Stage::NeedKey { .. })
+            });
+            rig.drop_files(&[open]);
+            rig.until("installed", |app| {
+                matches!(app.storage.setup.stage, Stage::Failed(_))
+            });
+            let installed = novem_s9::install::Installed::load(&rig.app.storage.files().unwrap());
+            assert_eq!(installed.unwrap().file, "S9___V22.bin");
+        }
+
+        #[test]
+        fn a_dropped_download_installs_and_the_camera_tries_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let download = dir.path().join("S9___V21.zip");
+            let bin = s9_update(TYPE_VERBATIM);
+            std::fs::write(&download, zipped("S9___V21.bin", &bin)).unwrap();
+            let mut rig = rig(dir.path());
+            rig.drop_files(&[download]);
+            assert!(rig.app.storage.setup.busy());
+            rig.until("finished", |app| !app.storage.setup.busy());
+
+            let files = rig.app.storage.files().unwrap();
+            assert!(files.flash().is_file());
+            // Synthetic firmware has no boot table, so it can't start, and
+            // the card says so instead of going quiet.
+            let Stage::Failed(reason) = &rig.app.storage.setup.stage else {
+                panic!("{:?}", rig.app.storage.setup.stage);
+            };
+            assert!(reason.contains("DC-S9 2.1 installed"), "{reason}");
+            assert!(rig.app.setup_visible());
+        }
+
+        #[test]
+        fn a_locked_download_waits_for_its_key() {
+            let dir = tempfile::tempdir().unwrap();
+            let download = dir.path().join("S9___V21.bin");
+            std::fs::write(&download, s9_update(TYPE_ENCRYPTED)).unwrap();
+            let notes = dir.path().join("notes.txt");
+            std::fs::write(&notes, "no key here").unwrap();
+            let key = dir.path().join("camera.key");
+            std::fs::write(&key, KEY).unwrap();
+
+            let mut rig = rig(dir.path());
+            rig.drop_files(&[download]);
+            rig.until("asked for the key", |app| {
+                matches!(app.storage.setup.stage, Stage::NeedKey { .. })
+            });
+            rig.drop_files(&[notes]);
+            rig.until("looked at the notes", |app| {
+                matches!(
+                    app.storage.setup.stage,
+                    Stage::NeedKey { note: Some(_), .. }
+                )
+            });
+            rig.drop_files(&[key]);
+            rig.until("installed", |app| {
+                matches!(app.storage.setup.stage, Stage::Failed(_))
+            });
+            let files = rig.app.storage.files().unwrap();
+            assert!(files.flash().is_file());
+            assert!(files.keys().join("update-aes.hex").is_file());
+        }
+
+        /// The signature key alone isn't enough: the card says what it
+        /// found, keeps it, and installs once the decryption key follows.
+        #[test]
+        fn the_signature_key_alone_is_kept_and_the_card_waits_for_the_other() {
+            use novem_firmware::p256;
+            use novem_firmware::upd::{Image, SIGNATURE_LEN, SIGNATURE_OFFSET, refresh_checksum};
+            use novem_firmware::update::signed_digest;
+
+            let signer = [0x3c; 32];
+            // Long enough to cover the signed range.
+            let mut data = Builder::new(novem_s9::spec::PLATFORM_CODE)
+                .key(KEY)
+                .partition_at("program", TYPE_ENCRYPTED, 0x80000, vec![0x22; 8192])
+                .build();
+            let digest = signed_digest(&Image::parse(&data).unwrap()).unwrap();
+            let signature = p256::sign(&digest, &signer).unwrap();
+            data[SIGNATURE_OFFSET..SIGNATURE_OFFSET + SIGNATURE_LEN].copy_from_slice(&signature);
+            refresh_checksum(&mut data);
+            let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+            let dir = tempfile::tempdir().unwrap();
+            let download = dir.path().join("S9___V21.zip");
+            std::fs::write(&download, zipped("S9___V21.bin", &data)).unwrap();
+            let public = dir.path().join("panasonic_pub.hex");
+            std::fs::write(&public, hex(&p256::public_key(&signer).unwrap())).unwrap();
+            let aes = dir.path().join("keys.md");
+            std::fs::write(&aes, format!("# keys\n\naes: {}\n", hex(&KEY))).unwrap();
+
+            let mut rig = rig(dir.path());
+            rig.drop_files(&[download]);
+            rig.until("asked for the key", |app| {
+                matches!(app.storage.setup.stage, Stage::NeedKey { .. })
+            });
+            rig.drop_files(&[public]);
+            rig.until("read the signature key", |app| {
+                matches!(
+                    app.storage.setup.stage,
+                    Stage::NeedKey {
+                        note: Some(_),
+                        checking: false,
+                        ..
+                    }
+                )
+            });
+            let Stage::NeedKey { keys, note, .. } = &rig.app.storage.setup.stage else {
+                unreachable!();
+            };
+            assert!(keys.public.is_some() && keys.aes.is_none());
+            let note = note.as_ref().unwrap();
+            assert!(note.good, "{note:?}");
+            assert!(
+                note.text
+                    .contains("Signature key found in panasonic_pub.hex"),
+                "{note:?}"
+            );
+
+            rig.drop_files(&[aes]);
+            rig.until("installed", |app| {
+                matches!(app.storage.setup.stage, Stage::Failed(_))
+            });
+            let installed = novem_s9::install::Installed::load(&rig.app.storage.files().unwrap());
+            assert!(installed.unwrap().signature_checked);
+        }
+
+        #[test]
+        fn before_firmware_the_panel_has_no_sd_card() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig(dir.path());
+            rig.app.panel_open = true;
+            rig.app.storage.setup.dismissed = true;
+            rig.step(vec![]);
+            assert!(!rig.app.storage.asks.contains(&panel::Ask::AddToCard));
+            rig.app.storage.asks.push(panel::Ask::Install);
+            rig.step(vec![]);
+            assert!(rig.app.setup_visible(), "Install… brings the card back");
+        }
+
+        #[test]
+        fn with_firmware_running_a_drop_goes_onto_the_sd_card() {
+            let dir = tempfile::tempdir().unwrap();
+            let download = dir.path().join("S9___V22.zip");
+            let bin = s9_update(TYPE_VERBATIM);
+            std::fs::write(&download, zipped("S9___V22.bin", &bin)).unwrap();
+            let mut rig = rig(dir.path());
+            rig.app.core = Core::Running(Emulation::spawn(Machine::default()));
+            assert!(!rig.app.setup_visible());
+
+            rig.drop_files(&[download]);
+            rig.until("copied", |app| {
+                app.storage
+                    .card_view()
+                    .is_some_and(|card| !card.copying && !card.entries.is_empty())
+            });
+            let card = rig.app.storage.card_view().unwrap();
+            assert_eq!(card.entries[0].name, "S9___V22.bin");
+            assert_eq!(card.fresh.map(|(name, _)| name), Some("S9___V22.bin"));
+            assert!(card.root.join("S9___V22.bin").is_file());
+            assert!(rig.app.panel_open, "the panel opens to show the card");
+        }
+
+        /// Drops Panasonic's download on an empty camera and checks that it
+        /// installs and boots. `NOVEM_UPDATE` is the ZIP; `NOVEM_KEYS` is the
+        /// file or folder with the keys, which is dropped too.
+        #[test]
+        #[ignore = "needs Panasonic's download and the update keys"]
+        fn real_install() {
+            let (Some(download), Some(keys)) = (from_env("NOVEM_UPDATE"), from_env("NOVEM_KEYS"))
+            else {
+                return;
+            };
+            let mut dropped = vec![download];
+            if keys.is_dir() {
+                let mut found: Vec<_> = std::fs::read_dir(&keys)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                found.sort();
+                dropped.extend(found);
+            } else {
+                dropped.push(keys);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig(dir.path());
+            rig.drop_files(&dropped);
+            rig.until("installed", |app| !app.storage.setup.busy());
+            assert!(
+                matches!(rig.app.storage.setup.stage, Stage::Ready),
+                "{:?}",
+                rig.app.storage.setup.stage
+            );
+            assert!(matches!(rig.app.core, Core::Running(_)));
+            assert!(rig.input().power, "the camera comes back on");
+            assert!(rig.app.storage.installed);
+            assert!(!rig.app.setup_visible());
+            println!("{}", rig.app.firmware.as_deref().unwrap_or("-"));
+        }
+
+        type Prepare = Box<dyn Fn(&mut NovemApp)>;
+
+        /// Renders the install card in each of its states, and the SD card
+        /// in the panel, into target/snapshots/install-*.png.
+        #[test]
+        #[ignore = "writes target/snapshots"]
+        fn install_snapshots() {
+            use eframe::egui::HoveredFile;
+
+            use crate::snapshot::Canvas;
+
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let out = manifest.join("../../target/snapshots");
+            std::fs::create_dir_all(&out).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+            let update = Arc::new(novem_s9::install::Update {
+                name: "S9___V21.bin".to_owned(),
+                data: s9_update(TYPE_ENCRYPTED),
+            });
+            let shots: [(&str, Prepare, bool); 6] = [
+                ("ready", Box::new(|_| {}), false),
+                ("hover", Box::new(|_| {}), true),
+                (
+                    "busy",
+                    Box::new(|app| {
+                        app.storage.setup.stage = Stage::Busy {
+                            title: "Installing DC-S9 2.1".to_owned(),
+                            step: "Writing program".to_owned(),
+                            fraction: Some(0.63),
+                        };
+                    }),
+                    false,
+                ),
+                (
+                    "key",
+                    Box::new(move |app| {
+                        app.storage.setup.stage = Stage::NeedKey {
+                            update: Arc::clone(&update),
+                            keys: novem_s9::install::Keys {
+                                aes: None,
+                                public: Some([1; 64]),
+                            },
+                            note: Some(crate::setup::Note {
+                                text: "Signature key found in panasonic_pub.hex. The decryption key is in a different file.".into(),
+                                good: true,
+                            }),
+                            checking: false,
+                        };
+                    }),
+                    false,
+                ),
+                (
+                    "failed",
+                    Box::new(|app| {
+                        app.storage.setup.stage = Stage::Failed(
+                            "the file is damaged: its checksum doesn't match. Download it again."
+                                .into(),
+                        );
+                    }),
+                    false,
+                ),
+                (
+                    "card",
+                    Box::new(|app| {
+                        let card = app.storage.card_view().unwrap().root.to_owned();
+                        std::fs::create_dir_all(card.join("DCIM")).unwrap();
+                        std::fs::write(card.join("S9___V21.bin"), s9_update(TYPE_VERBATIM))
+                            .unwrap();
+                        std::fs::write(card.join("S9___V20.bin"), s9_update(TYPE_VERBATIM))
+                            .unwrap();
+                        app.core = Core::Running(Emulation::spawn(Machine::default()));
+                        app.firmware = Some("DC-S9 2.1 · 7 images".to_owned());
+                        app.storage.installed = true;
+                    }),
+                    true,
+                ),
+            ];
+            for (name, prepare, hovering) in shots {
+                let ctx = Context::default();
+                let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+                app.storage = Storage::new(Some(dir.path().to_owned()));
+                prepare(&mut app);
+                let mut canvas = Canvas::new(1600, 1000, BACKDROP);
+                let mut last = None;
+                for frame in 1..=20u32 {
+                    let input = RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(frame) / 60.0),
+                        hovered_files: if hovering {
+                            vec![HoveredFile::default()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| app.frame(ui, None));
+                    canvas.update(&output.textures_delta);
+                    output.textures_delta.clear();
+                    last = Some(ctx.tessellate(output.shapes, output.pixels_per_point));
+                }
+                canvas.clear(BACKDROP);
+                canvas.paint(&last.unwrap(), 1.0);
+                image::save_buffer(
+                    out.join(format!("install-{name}.png")),
+                    &canvas.rgba(),
+                    canvas.width as u32,
+                    canvas.height as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn removing_the_firmware_empties_the_camera() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig(dir.path());
+            let files = rig.app.storage.files().unwrap();
+            std::fs::create_dir_all(files.flash().parent().unwrap()).unwrap();
+            std::fs::write(files.flash(), [0u8; 16]).unwrap();
+            rig.app.core = Core::Running(Emulation::spawn(Machine::default()));
+            rig.app.storage.installed = true;
+            rig.app.send(InputEvent::Power(true), 0.0);
+
+            rig.app.storage.asks.push(panel::Ask::RemoveFirmware);
+            rig.step(vec![]);
+            assert!(!files.flash().exists());
+            assert!(matches!(rig.app.core, Core::Idle(_)));
+            assert!(!rig.input().power);
+            assert!(rig.app.setup_visible(), "back to the install card");
+        }
+    }
+
+    #[test]
     fn dragging_the_monitor_edge_swings_it_out() {
         let mut rig = Rig::new();
         let layout = rig.layout();
@@ -696,6 +1480,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = NovemApp::with_camera(&ctx, Camera::new(Some(dir)));
         app.panel_open = false;
+        app.storage.setup.dismissed = true;
         let sizes = [
             ("", vec2(1600.0, 1000.0)),
             ("native-", vec2(1660.0, 1460.0)),
@@ -714,7 +1499,7 @@ mod tests {
                         time: Some(f64::from(frame) / 60.0),
                         ..Default::default()
                     };
-                    let mut output = ctx.run_ui(input, |ui| app.frame(ui));
+                    let mut output = ctx.run_ui(input, |ui| app.frame(ui, None));
                     canvas.update(&output.textures_delta);
                     output.textures_delta.clear();
                     last = Some(ctx.tessellate(output.shapes, output.pixels_per_point));
@@ -722,17 +1507,17 @@ mod tests {
                 canvas.clear(BACKDROP);
                 canvas.paint(&last.unwrap(), 1.0);
             };
-            app.machine.send(InputEvent::Power(false));
+            app.send(InputEvent::Power(false), 0.0);
             for _ in 0..600 {
                 run(&mut app, 1, &mut canvas);
                 if app.camera.skin_note().is_some() || app.camera.ready() {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
             }
             assert!(app.camera.ready(), "{:?}", app.camera.skin_note());
             // Same mode and power as the photos.
-            app.machine.send(InputEvent::ModeDial(ModeDial::Program));
+            app.send(InputEvent::ModeDial(ModeDial::Program), 0.0);
             app.mode_steps = 1;
             let poses = [
                 ("closed", Monitor::OUT),
@@ -751,9 +1536,9 @@ mod tests {
             ];
             for (k, (name, pose)) in poses.into_iter().chain(powered).enumerate() {
                 if k == poses.len() {
-                    app.machine.send(InputEvent::Power(true));
+                    app.send(InputEvent::Power(true), 0.0);
                 }
-                app.machine.send(InputEvent::Monitor(pose));
+                app.send(InputEvent::Monitor(pose), 0.0);
                 run(&mut app, 40, &mut canvas);
                 let path = out.join(format!("{prefix}{name}.png"));
                 image::save_buffer(
@@ -768,10 +1553,12 @@ mod tests {
             if prefix.is_empty() {
                 let mut plain = NovemApp::with_camera(&ctx, Camera::plain());
                 plain.panel_open = false;
-                plain.machine.send(InputEvent::Power(true));
-                plain
-                    .machine
-                    .send(InputEvent::Monitor(Monitor::OUT.moved_toward(120.0, 180.0)));
+                plain.storage.setup.dismissed = true;
+                plain.send(InputEvent::Power(true), 0.0);
+                plain.send(
+                    InputEvent::Monitor(Monitor::OUT.moved_toward(120.0, 180.0)),
+                    0.0,
+                );
                 run(&mut plain, 40, &mut canvas);
                 let path = out.join("plain.png");
                 image::save_buffer(
@@ -800,6 +1587,93 @@ mod tests {
         }
     }
 
+    /// A file named by `var`. Without it the test is skipped, so a run of
+    /// every ignored test passes on a machine that doesn't have the file.
+    fn from_env(var: &str) -> Option<PathBuf> {
+        let path = std::env::var_os(var).map(PathBuf::from);
+        if path.is_none() {
+            println!("skipped: {var} is not set");
+        }
+        path
+    }
+
+    /// Boots the firmware through the whole GUI, emulator thread and panel
+    /// included, and writes the result to target/snapshots. Set
+    /// `NOVEM_FIRMWARE` to a flash image or a `program` partition; without
+    /// it, the test boots what the GUI would find in `private/`.
+    #[test]
+    #[ignore = "needs a firmware image; writes target/snapshots"]
+    fn firmware_boot() {
+        use crate::snapshot::Canvas;
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let found = || firmware::discover(private::find_root(manifest).as_deref());
+        let Some(image) = std::env::var_os("NOVEM_FIRMWARE")
+            .map(PathBuf::from)
+            .or_else(found)
+        else {
+            println!("skipped: set NOVEM_FIRMWARE, or install firmware in the GUI");
+            return;
+        };
+        let out = manifest.join("../../target/snapshots");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let ctx = Context::default();
+        let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+        app.boot(&Request {
+            flash: Some(image),
+            ..Request::default()
+        });
+        assert!(app.firmware_error.is_none(), "{:?}", app.firmware_error);
+        assert!(
+            matches!(app.core, Core::Running(_)),
+            "the emulator thread did not start"
+        );
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let mut canvas = Canvas::new(1600, 1000, BACKDROP);
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut last = None;
+        let mut frame = 0u32;
+        // A few frames past the marker, so the console view has scrolled to
+        // the line the boot ended on.
+        let mut settle = 0;
+        while Instant::now() < deadline && settle < 4 {
+            frame += 1;
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) / 60.0),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame(ui, None));
+            canvas.update(&output.textures_delta);
+            output.textures_delta.clear();
+            last = Some(ctx.tessellate(output.shapes, output.pixels_per_point));
+            settle = if app.console.contains("Run /sbin/init") {
+                settle + 1
+            } else {
+                0
+            };
+            thread::sleep(Duration::from_millis(16));
+        }
+        canvas.clear(BACKDROP);
+        canvas.paint(&last.unwrap(), 1.0);
+        image::save_buffer(
+            out.join("firmware-boot.png"),
+            &canvas.rgba(),
+            canvas.width as u32,
+            canvas.height as u32,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+        println!("{}", app.console);
+        assert!(
+            app.console.contains("Run /sbin/init"),
+            "the boot never reached init:\n{}",
+            app.console
+        );
+    }
+
     /// Renders the README images into docs/images. Uses the plain drawing
     /// only, so the output is safe to commit.
     #[test]
@@ -822,6 +1696,7 @@ mod tests {
             let ctx = Context::default();
             let mut app = NovemApp::with_camera(&ctx, Camera::plain());
             app.panel_open = panel;
+            app.storage.setup.dismissed = true;
             let mut canvas = Canvas::new(1600, 1000, BACKDROP);
             let mut frame = 0u32;
             let mut run = |app: &mut NovemApp, frames: u32, canvas: &mut Canvas| {
@@ -833,7 +1708,7 @@ mod tests {
                         time: Some(f64::from(frame) / 60.0),
                         ..Default::default()
                     };
-                    let mut output = ctx.run_ui(input, |ui| app.frame(ui));
+                    let mut output = ctx.run_ui(input, |ui| app.frame(ui, None));
                     canvas.update(&output.textures_delta);
                     output.textures_delta.clear();
                     last = Some(ctx.tessellate(output.shapes, output.pixels_per_point));

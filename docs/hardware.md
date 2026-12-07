@@ -50,6 +50,16 @@ Kolari Vision's teardown (November 2024) shows a single main PCB reached after r
 
 The S9 firmware's UPD header carries the platform code `MC8259` and has 55 partitions. Compared to the S5II it has a larger `lut_data` partition, no `lut2_data`, `grid_data` or `music`, and an S9-only `dsh_adj` partition. The generation before the S5II (S1, S1H, S5) ran Linux; the S5II generation's images have no kernel or root filesystem partitions. Details in [firmware.md](firmware.md).
 
+### Bringing the kernel up
+
+The device tree in the `program` partition leaves `bootargs` without a console, so the kernel prints nothing. The line the emulator patches in is `novem_s9::boot::BRINGUP_CMDLINE`, and every part of it comes from the image itself or from what the kernel prints while it runs:
+
+- `console=ttyUSI0 earlycon=mlb_usio,0xe700010` — the node the device tree calls `e700010.usio_uart`, which the kernel probes as `ttyUSI0` at MMIO `0xe700010`.
+- `root=/dev/mtdblock0` with `slram=slram0,0x4012A0000,+0x00400000,slram1,0x4016A0000,+0x02060000` — the two RAM disks the root filesystem is built from, at the addresses the kernel's `slram` driver is given.
+- `rdinit=/sbin/finit` — the camera's init, which the kernel then reports as `Run /sbin/init as init process`.
+
+With that line the kernel mounts the squashfs root read-only on device 31:0 and starts init. The `bootargs` property is fixed length, so the line has to fit: it is 150 bytes, and a longer one has to drop a disk or shorten `earlycon`.
+
 ## Sources
 
 - Panasonic DC-S9 specifications (panasonic.com spec pages) and owner's manual DVQP3138.

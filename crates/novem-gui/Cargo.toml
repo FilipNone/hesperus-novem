@@ -14,10 +14,18 @@ name = "novem-gui"
 path = "src/main.rs"
 
 [dependencies]
+clap.workspace = true
 eframe.workspace = true
 image.workspace = true
 novem-core.workspace = true
+novem-firmware.workspace = true
 novem-s9.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

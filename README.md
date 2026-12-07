@@ -18,7 +18,7 @@ A Panasonic LUMIX S9 emulator written in Rust. It emulates the full-frame mirror
   <img src="docs/images/showcase-rear.png" alt="Rear and top views of the S9 body, powered on, with colour bars on the rear screen and a side panel listing the machine state, control positions and recent input events" width="800">
 </p>
 
-The camera switched on with the monitor closed. The GUI doesn't run firmware yet, so the screen shows a test pattern. The panel on the right shows the machine state, where every control is, and the events the controls have sent.
+The camera switched on with the monitor closed and no firmware loaded, so the screen shows a test pattern. The panel on the right shows the machine state, where every control is, and the events the controls have sent.
 
 <p align="center">
   <img src="docs/images/showcase-tilted.png" alt="The same body with the monitor swung out to the side and tilted, the test pattern drawn in perspective" width="800">
@@ -32,11 +32,12 @@ These images use the plain drawing of the body. If Panasonic's product photos ar
 
 Hesperus Novem runs the first part of the S9's own firmware. You bring the firmware and its decryption key from your own camera; the project ships neither. This is what works today:
 
-- An ARMv8-A (AArch64) CPU interpreter written from scratch, with the MMU, exceptions, the generic timer and a GICv3 interrupt controller. It boots the S9's U-Boot and Linux 4.19 kernel as far as mounting the root filesystem and starting `/sbin/init`. The display, storage and most other peripherals are still stubs, and firmware runs only from the command line, so nothing reaches the camera screen yet.
+- An ARMv8-A (AArch64) CPU interpreter written from scratch, with the MMU, exceptions, the generic timer and a GICv3 interrupt controller. It boots the S9's U-Boot and Linux 4.19 kernel as far as mounting the root filesystem and starting `/sbin/init`, from the command line and from the desktop window. The display, storage and most other peripherals are still stubs, so nothing reaches the camera screen yet; the window shows the firmware's serial console instead.
 - The camera's firmware update path, in the camera's order: CRC, P-256 signature, AES decryption and a SHA-256 check of every partition, then a write into a virtual flash image. Nothing is written if a check fails.
+- Firmware install in the window: drop Panasonic's ZIP on the camera, or choose it, and it unpacks, installs and boots. Later downloads go onto a virtual SD card, a folder you can pick.
 - A desktop window with the S9's rear and top views. Every button, both dials, the mode dial, the power lever, the two-stage shutter button and the touch screen work with the mouse. Most of them also have a keyboard key, which you can see by hovering over the control.
 - A free-angle monitor that swings out and turns on two hinges that block each other the way the real ones do. Press M to step through its positions.
-- A side panel with the machine state, the position of every control, and a log of input events.
+- A side panel with the machine state, the position of every control, a log of input events and, once firmware is running, its serial console.
 - Tools for Panasonic's UPD body firmware: header, partition table, integrity checks, extraction and decryption. Plaintext code gets an entropy map and a guess at its instruction set. PLF lens firmware is recognised but not parsed yet.
 - Help for bringing up an undocumented SoC: the bus logs every access to an unmapped address, and stub devices count register reads and writes.
 - `novem hw`, which lists the S9's hardware blocks and how much is known about each. Sources are in [docs/hardware.md](docs/hardware.md).
@@ -85,6 +86,16 @@ To boot the firmware, decrypt it with the key from your camera and run its `prog
 novem fw decrypt <file> --out <dir> --key-file private/keys/<key>
 novem run --program <dir>/05_program_*.bin --console
 ```
+
+The window is simpler: start it with no firmware and drop [Panasonic's download](https://av.jpn.support.panasonic.com/support/global/cs/dsc/download/ff/dl/s9.html) on the camera, or click Choose file. The first time, it asks for the files that hold the keys: the decryption key is required, the signature key optional. On Wayland, use Choose file; dropping files needs X11, Windows or macOS for now.
+
+It also boots an image you give it, and shows the console in its side panel:
+
+```sh
+cargo run --release -p novem-gui -- --program <dir>/05_program_*.bin
+```
+
+`--flash` takes a raw flash image instead, and `--flash-base` says where its first byte sits in flash for a dump that doesn't start at 0. With neither, the GUI boots what it installed, then looks in `private/dumps/flash` and `private/extracted`. `--cmdline` replaces the kernel command line; the default is the one that makes the shipped kernel talk to the emulated serial port.
 
 [docs/firmware.md](docs/firmware.md) describes the update format, the key files and `novem fw apply`, which writes an update into a virtual flash image.
 

@@ -66,7 +66,13 @@ Every integer is little-endian, which is what the camera's verifier expects:
 2. the signature over the signed range,
 3. for every partition with a size: decrypt, compare the SHA-256 of the plaintext with the entry digest, then write the plaintext at the destination address.
 
-Nothing is written until every partition has passed, so a rejected image leaves the flash buffer untouched. A bad CRC, a bad signature, a digest mismatch and a destination that does not fit in the flash image are all typed errors. Partitions with size 0 are skipped.
+Nothing is written until every partition has passed, so a rejected image leaves the flash buffer untouched. A bad CRC, a bad signature, a digest mismatch and a destination that does not fit in the flash image are all typed errors. Partitions with size 0 are skipped. `apply_with_progress` reports both passes, checking then writing, so the GUI can show a progress bar.
+
+### Panasonic's download
+
+The download is a ZIP holding one `.bin`, named for the version: `S9___V21.zip` holds `S9___V21.bin` for version 2.1. Panasonic's procedure has you unzip it, copy the `.bin` to the root of a card formatted in the camera, then choose MENU > Setup > Firmware Version > Firmware Update. The camera won't offer the update with two or more firmware files on the card. When it's done, it turns itself off and on again ([Panasonic, procedure for update](https://av.jpn.support.panasonic.com/support/global/cs/dsc/download/ff/step1.html)).
+
+`crates/novem-firmware/src/package.rs` reads the ZIP or a bare file and returns the firmware inside, recognised by its magic rather than its name, so a renamed file or a macOS `__MACOSX` entry doesn't fool it. `crates/novem-s9/src/install.rs` picks the update whose model ID is `MC8259`, refuses other models and lens files with a message that names them, and installs it into a fresh 256 MiB flash image filled with `0xFF`, the size `novem fw apply` creates.
 
 ### What's in an S9 image
 

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use novem_firmware::{Format, entropy, isa, plf, upd, update};
+use novem_s9::install::FLASH_LEN as NEW_FLASH_LEN;
 use novem_s9::spec::{self, Confidence};
 use novem_s9::{BootOptions, InputEvent, Machine, RunState, private};
 
@@ -554,8 +555,6 @@ fn fw_decrypt(path: &Path, out: &Path, key_file: Option<&Path>) -> Result<()> {
 fn sha256_hex(bytes: &[u8]) -> String {
     novem_firmware::sha256_hex(bytes)
 }
-
-const NEW_FLASH_LEN: usize = 0x1000_0000;
 
 fn fw_apply(
     path: &Path,

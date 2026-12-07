@@ -252,6 +252,62 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
         .map(|dir| dir.join("private"))
 }
 
+/// Where an installed build keeps the same layout when it doesn't run from a
+/// checkout: the platform's per-user data folder.
+pub fn user_root() -> Option<PathBuf> {
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    if cfg!(windows) {
+        var("APPDATA").map(|dir| dir.join("Hesperus Novem"))
+    } else if cfg!(target_os = "macos") {
+        std::env::home_dir().map(|home| home.join("Library/Application Support/Hesperus Novem"))
+    } else {
+        var("XDG_DATA_HOME")
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| std::env::home_dir().map(|home| home.join(".local/share")))
+            .map(|dir| dir.join("hesperus-novem"))
+    }
+}
+
+/// The emulated camera's own files, which the frontends write: its flash
+/// after a firmware install, and its SD card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraFiles {
+    root: PathBuf,
+}
+
+impl CameraFiles {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+        }
+    }
+
+    /// The flash image an install writes and the GUI boots.
+    pub fn flash(&self) -> PathBuf {
+        self.root.join("camera/flash.bin")
+    }
+
+    /// What was installed into `flash`, as JSON.
+    pub fn firmware(&self) -> PathBuf {
+        self.root.join("camera/firmware.json")
+    }
+
+    /// The SD card's root, unless another folder was chosen.
+    pub fn default_card(&self) -> PathBuf {
+        self.root.join("camera/sd")
+    }
+
+    /// Remembers which folder is the SD card.
+    pub fn card_choice(&self) -> PathBuf {
+        self.root.join("camera/card.json")
+    }
+
+    /// Update keys: the AES payload key and the verifying public key.
+    pub fn keys(&self) -> PathBuf {
+        self.root.join("keys")
+    }
+}
+
 /// Creates the folder skeleton. Never touches existing files.
 pub fn create_layout(root: &Path) -> io::Result<()> {
     for requirement in REQUIREMENTS {
@@ -281,7 +337,8 @@ fn is_placeholder(path: &Path) -> bool {
     )
 }
 
-fn identify(path: &Path) -> io::Result<DetectedFirmware> {
+/// Reads just enough of `path` to tell what firmware it is, if any.
+pub fn identify(path: &Path) -> io::Result<DetectedFirmware> {
     use std::io::Read;
     let mut head = Vec::with_capacity(upd::TABLE_OFFSET);
     fs::File::open(path)?
