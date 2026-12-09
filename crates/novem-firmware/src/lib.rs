@@ -4,6 +4,7 @@
 pub mod aes;
 pub mod entropy;
 pub mod isa;
+pub mod lz4;
 pub mod p256;
 pub mod package;
 pub mod plf;
@@ -62,6 +63,8 @@ pub enum Error {
         size: u32,
         flash_len: usize,
     },
+    #[error("LZ4 data is corrupt: {0}")]
+    Lz4(String),
     #[error("the archive can't be unpacked: {0}")]
     Archive(String),
     #[error("read failed: {0}")]
