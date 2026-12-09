@@ -26,7 +26,7 @@ The camera switched on with the monitor closed and no firmware loaded, so the sc
 
 The monitor swung out and tilted. Drag it to move it, and it snaps into the same clicks as the real hinges.
 
-These images use the plain drawing of the body. If Panasonic's product photos are in `private/photos`, the GUI draws the body from them instead.
+These images use the plain drawing of the body. If Panasonic's product photos are in `private/photos`, the GUI draws the body from them instead. I will be adding a better solution in the future.
 
 ## Features
 

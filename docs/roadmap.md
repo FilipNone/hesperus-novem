@@ -43,6 +43,8 @@ Done when the emulator prints the camera's boot log.
 
 Done when the camera reaches its live-view screen (with no image) and the menus work.
 
+Status: the application boots on three cores and draws its own screens. The GC355 OpenVG core runs galcore's command buffers and the display controller scans the result out to the LCD. The first-start screens (time zone, clock, lens focal length), live view's information screen and the menu all appear, and the cursor keys, MENU/SET, Cancel and the control dial drive them. `novem run --input` presses keys and saves LCD snapshots from the command line. Still open: touch, the front dial, the mode dial's effect, live view itself, the RTC and the battery gauge. The time zone prompt appears under a second of emulated time after power-on, as on the camera, and the GUI test reaches the menu in about a minute and a half.
+
 ## Phase 5: imaging
 
 - Sensor interface: feed frames from a file, a webcam or a synthetic scene.

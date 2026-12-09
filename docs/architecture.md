@@ -13,7 +13,7 @@ novem-cli ─┘             └─> novem-firmware
 - `Bus` maps address ranges to `Memory` (RAM or ROM) or to a `Device`. Regions can't overlap. Accesses are little-endian and 1, 2, 4 or 8 bytes wide.
 - `UnmappedPolicy::Log` makes unmapped reads return 0 and drops unmapped writes, while recording the address, size, count and last value written. This is how we bring up an undocumented SoC: run the firmware, read the log, and work out which peripherals it touches. `UnmappedPolicy::Fault` turns the same accesses into errors once the map is known.
 - `StubDevice` stands in for a peripheral we don't understand. It latches writes, returns them on read, and counts accesses per offset, which makes polling loops easy to spot.
-- `Cpu` is the interface a CPU core implements: `reset`, `step` (returns cycles), `pc`, `set_irq_line`. `aarch64::Aarch64` implements it as an ARMv8-A interpreter, enough to boot the S9's U-Boot and Linux kernel.
+- `Cpu` is the interface a CPU core implements: `reset`, `step` (returns cycles), `run_for`, `pc`, `set_irq_line`. `aarch64::Aarch64` implements it as an ARMv8-A interpreter with a block translator, enough to boot the S9's U-Boot and Linux kernel and the camera's RTOS. See [Speed](#speed).
 - `Scheduler` is a cycle-based event queue. Events due on the same cycle fire in the order they were scheduled, which keeps runs deterministic.
 - `Framebuffer` is an RGBA8 image used for the LCD and, later, HDMI.
 
@@ -33,7 +33,15 @@ With an image given on the command line or found in `private/camera`, `private/d
 
 The thread owns the machine outright. Input arrives on a channel and everything drawn comes from a snapshot the thread refreshes thirty times a second: machine status, the LCD and the serial console. The window keeps its own copy of the input state, so drawing the body never waits for the machine.
 
-The device tree's own `bootargs` leave the kernel's console silent, so the GUI patches in `novem_s9::boot::BRINGUP_CMDLINE` unless `--cmdline` says otherwise. That line also names the two RAM disks the root filesystem needs.
+A whole flash image, loader1 included, boots the whole camera (`Machine::boot_camera`): loader1 at EL3, the application on cores 0 to 2 and Linux on core 3. This is what draws the camera's own screens. A `program` partition, an image at another flash address, or an explicit `--cmdline` boots Linux alone instead.
+
+For the Linux-only boot, the device tree's own `bootargs` leave the kernel's console silent, so the GUI patches in `novem_s9::boot::BRINGUP_CMDLINE` unless `--cmdline` says otherwise. That line also names the two RAM disks the root filesystem needs.
+
+## The LCD
+
+The application draws its screens with OpenVG on the GC355 (`devices::gpu`, `devices::vg`, `devices::raster`). `Gc355` runs galcore's command buffers when the driver writes their length. Pipe states go to `VgRenderer`, which draws paths, rectangles and images into the window buffer in DRAM. The display task then points DISP1's graphics channels at that buffer, and `Machine::scan_out` copies the channels to the LCD. The GUI calls it each time it refreshes; the CLI calls it for `--lcd` and for `lcd` items in `--input`.
+
+`cargo test -p novem-gui --release -- --ignored firmware_menu` boots a whole flash image in the GUI, presses through the first-start screens to MENU > Setup and writes the LCD to `target/snapshots`. It runs about 6 billion instructions, a minute and a half on a desktop.
 
 ## Installing firmware and the SD card
 
@@ -49,12 +57,28 @@ On Wayland, winit 0.30, which eframe 0.38 uses, doesn't deliver dropped files, s
 
 1. If the camera is on and a CPU is attached, step the CPU until the frame's cycle budget is spent, firing scheduler events as they come due.
 2. Fire any events left in the frame, such as vblank.
-3. With no CPU attached, draw the test screen: colour bars, touch crosshair, and shutter state bars.
+3. With no CPU attached, draw the test screen: colour bars, touch crosshair, and shutter state bars. Otherwise scan DISP1 out to the LCD.
 4. On a CPU fault, the machine halts and reports why. Turning the power off and on clears it.
 
 `Machine::run_slice` does the same work a bounded number of instructions at a time instead of a whole frame, for frontends that share the machine with a user interface. It stops early on a halt, so the caller can come back for the next slice.
 
 The CPU clock is a placeholder (1 GHz) until the real SoC clock is known.
+
+## Speed
+
+Each core interprets instructions, and code that runs often is translated to host code with Cranelift (`crates/novem-core/src/aarch64/jit`). A block covers integer, load/store and branch instructions on one guest page, follows direct branches and loops inside itself, and hands anything else to the interpreter through a helper call. Translation runs on a thread of its own, so the cores keep interpreting while a block is being made. A block never runs past the end of the slice, a timer or an interrupt poll, so the machine state after each instruction is the same as with the interpreter alone. `jit/tests.rs` checks this on random instructions and short random blocks. A write to a page that blocks came from drops every block.
+
+Loads, stores and instruction fetches to RAM go through a per-core table of host page pointers (`aarch64/fast.rs`) instead of the page tables and the bus. Devices, faults and accesses that cross a page take the slow path. Only `fast.rs`, the translator and its code memory use `unsafe`.
+
+Time also goes faster when nothing happens:
+
+- A loop that comes back to the same instruction with every register unchanged and no store, device access or system register access can't make progress within a slice, so `aarch64/spin.rs` counts its iterations as run up to the slice end or the next timer. That covers the RTOS idle loop and spinlocks.
+- A core only asks the interrupt controller for news after something that can change its answer: a device access that reached the controller or moved an interrupt line, a CPU interface register, an exception or a timer.
+- When every core sleeps in WFI, the machine jumps straight to the earliest timer, device event (`Device::next_event`), scheduled event or queued pin change.
+
+On a Ryzen 9 5900X the time zone prompt appears about 10 seconds after power-on, under one emulated second in. The boot itself is the slowest part, at about a tenth of real time. Live view runs at about 2.1 times real time, and stretches where the application draws many screens on the GPU at about 0.4 times.
+
+Switches for checking the translator against the interpreter: `NOVEM_NO_JIT` turns it off, `NOVEM_JIT_SYNC` translates each block before going on, `NOVEM_NO_SPIN_SKIP` runs idle loops instruction by instruction, `NOVEM_STATE_TRACE=N` prints a hash of every core's registers each N instructions of `novem run`, and `NOVEM_SPEED=N` prints the speed each N instructions.
 
 ## Adding hardware
 

@@ -69,7 +69,7 @@ The interrupt controller is a GICv3. Its node carries a Panasonic `black-list` p
 
 The generic timer runs at 24 MHz. The timer node has no `clock-frequency`; U-Boot writes 24 MHz to `CNTFRQ_EL0` on entry. The 25 MHz clock in U-Boot's own tree feeds a different timer block. The kernel's tree has fixed clocks of 48, 24, 27 and 196 MHz. Nothing gives the core clock: the CPU nodes have no clocks or operating points, and the application does its own voltage and frequency scaling.
 
-PSCI is version 0.2 over SMC in the kernel's tree. U-Boot itself runs at EL3, and the image has no TF-A or OP-TEE. U-Boot enters the kernel at EL2.
+PSCI is version 0.2 over SMC in the kernel's tree. The image has no TF-A or OP-TEE: `loader1` stays resident at EL3 and answers PSCI itself. U-Boot runs at non-secure EL2 and enters the kernel at EL2.
 
 Accelerators, all driven by the application and invisible to Linux:
 
@@ -128,10 +128,10 @@ The application lists four SDRAM PHYs in two power domains, and its factory scre
 
 1. `loader1`, the 128 KiB at the start of flash, is AArch64 DDR PHY training code that loads at `0x0820_0000`.
 2. The boot table at the start of `program` lists the application at `0x4_0F92_6000`, U-Boot at `0x4_0018_0000`, the gzip kernel at `0x4_0020_0000`, the device tree at `0x4_0129_0000`, the two root file systems at the `slram` addresses, and a glyph table at 0.
-3. U-Boot 2019.07 starts at EL3, sets the timer frequency, unzips the kernel to `0x4_0370_0000` and boots it with the device tree. It has no environment storage and no boot delay. It leaves `bootargs` alone but compacts the device tree in place, so the tree in RAM is smaller than the copy in flash.
+3. U-Boot 2019.07 starts on core 3 at non-secure EL2 (SCR `0x531`, x0 the device tree at `0x4_0129_0000`), after the application sends PSCI CPU_ON for that core. It sets the timer frequency, unzips the kernel to `0x4_0370_0000` and boots it with the device tree. It has no environment storage and no boot delay. It leaves `bootargs` alone but compacts the device tree in place, so the tree in RAM is smaller than the copy in flash.
 4. Linux 4.19.124 starts on one core.
 
-The application has error messages for failing to load Linux and its second root file system, so it may be the application, not `loader1`, that copies the images into DRAM. Nothing confirms the order yet.
+`loader1` releases cores 1 and 2 with bit 6 of the reset controller's `0x0D15_4244` and core 3 with bit 8. Cores 0 to 2 start the application at secure EL1 at `0x4_0F92_6000`. The application loads boot table entries 2 to 6 itself, which explains its error messages for failing to load Linux and its second root file system.
 
 ## Storage
 
@@ -167,7 +167,81 @@ The application drives everything else, and the device tree doesn't describe any
 - Indicators: the firmware names power, self-timer, Wi-Fi and two SD card LEDs.
 - Temperature: three readings, with separate overheat warnings for the body, the lens and Wi-Fi.
 
-## Firmware side
+## What the application needs from the hardware
+
+The emulator boots the application far enough to start its UI tasks. Each block below is modelled from the application's own driver code; the addresses in brackets are where to look.
+
+- Sub-microcontroller: USIO channel 5 at `0x0E70_0050`, 4 Mbaud 8E1, no DMA. The SoC sends 8-byte frames; each answer has a fixed length per command and echoes the command in its first byte, and `0xFE` is a NAK. If a boot command fails, `loader1` powers off (`0x0820_24EC`). The application reads the input port only when the 0x56 poll reports bit 0, and keeps the screen dark until it has read it once. The real camera shows its first-start prompt right after power-on without a key press, so the controller must have that event pending at power-on; modelled that way, the time zone prompt appears 0.4 to 0.9 emulated seconds after power-on. Keys arrive as a port bit (MENU/SET is bit 12, active low) and as resistor ladders on its ADC channels: channel 10 has Up `0x9A0`, Down `0x2E2`, Right `0x688` and Left `0`; channel 11 has Cancel `0` and Playback `0x2E2`; channel 6 has Q.MENU `0` and DISP `0x2E2`. A ladder matches within `0xE0`. The mode dial is on channels 5 and 7. The battery check (`0x11C7A01A0`) powers off below 6.43 V.
+- Dials and shutter are SoC pins. The control dial interrupts on pin 141 with direction on pin 198, the front dial on pins 199 and 124, and the shutter on pins 177 and 178.
+- The key scan reads its SoC-pin buttons through the GPIO API (`0x11CB52D20`) and a logical pin table (`0x11E1BB9F0`). Each is pressed while its line is low: shutter half press on pin 178 (logical `0x7A`), full press on pin 177 (`0x79`), video REC on pin 179 (`0x7B`) and exposure compensation on pin 112 (`0x4B`). With these lines left low the application sees the shutter held down. It then starts a capture when the first-start prompts close, and the capture never finishes without a sensor, so every later key is refused (key block `0x1_1655_28D6` bit 0, set through `0x11C9DDCE0`).
+- The dial interrupts come through the main pin controller's interrupt unit at `0x0C86_F000`, the second `reg` of `pinctrl@d151000` in Linux's device tree. The application's driver (`DD_EXIU_*`, `0x11CE354A0` to `0x11CE360D0`) puts EIMASK at `0x00`, EIREQSTA at `0x08`, EIREQCLR at `0x10`, EILVL at `0x14` and EIEDG at `0x18`. Its inputs are numbered 16 to 31, each with two request bits (`n - 16` and `n`), and the key-scan module registers their handlers at interrupts 91 to 106 (`0x11CCD5080`). The control dial is input 24 at interrupt 99, set to fire on both edges; its handler (`0x11CCD4BE0`) counts a detent while pin 141 is low, +1 when pin 198 is low and -1 when it's high. Which way is clockwise isn't known.
+- GPIO data registers: one 32-bit word per 16 pins, listed at `0x11E576A80`. Pins 0 to 47 are at `0x0DFF_B000`, `+0x4` and `+0xC`, pins 48 to 399 at `0x0D15_1010` onwards. A write sets the pins selected in the upper half to the lower half's levels. Pin 2 has to read high: the key scan (`0x11CACB3B0`) treats it low for over a second as a fault.
+- SPI: three controllers at `0x0F00_0000` (driver `0x11CE3ED80`). Channel 1 carries SambaZ, the stabiliser's DSP. At boot the application downloads three blocks into it and reads back each block's checksum, the 32-bit sum of its big-endian words, with commands `0x66` and `0x67` (`0x11CBE5760`). A wrong checksum ends in a system error on screen.
+- PRO, the image pipeline at `0x1600_0000`: many units with a trigger word that reads 3 while running and 2 while stopped. The sensor-top sync generators (triggers at `+0x800 + 0x100 * n`) raise vertical sync flags in `+0x164`, enabled by `+0x160`, on GIC interrupt 181. The camera's frame-driven tasks wait for them. F_B2R (`+0x22_0800`) refuses to start unless it reads idle.
+- Address converters at `0x1664_0000`, sixteen instances from the table at `0x10F9D34F8`. A started port's trigger has to read 2 or 3.
+- `IM_RDMA` at `0x164C_0000`: three channels whose triggers must read stopped at init.
+- Display controller at `0x1648_0000`, three instances `0x4000` apart; DISP1 drives the LCD. The interrupt handler is at `0x11D397130` on GIC 140 to 142.
+- I2C at `0x0E00_5000`, `0x0E00_5400`, `0x0E00_5800` and `0x0DFF_7000`. No devices are modelled yet, so channel 0 logs NACKs.
+- The application's interrupt table (entries of `0x38` bytes, e.g. `0x10FAB5A40`) numbers interrupts one above the GIC IDs.
+
+### The OSD is drawn by the GPU
+
+The menu and every other on-screen display are drawn with OpenVG and EGL (`osd_trans_ovg.c`, `gmw_vg_ctrl.c`), rendered by the Vivante GPU at `0x16E0_0000` (register window `0x800`, from galcore's platform data at `0x11CE67F98`). The OSD planes themselves are 8 bits per pixel: 1024 x 640 for the LCD and 2048 x 1080 for the second plane, cleared to index 250.
+
+galcore identifies the chip from its registers (`0x18`, `0x20`, `0x24`, `0xA8`, `0xE8`, `0x30`) and looks it up in a feature database of 199 entries covering most Vivante cores (`0x10FA78E48`). The application has no shader compiler, so OpenVG runs on a dedicated VG core and not on a 3D pipe.
+
+The core is a GC355. Its registers were read on a running S9 (firmware 2.1) with the USB console's `dd`, where the GPU is identity mapped:
+
+| offset | value | offset | value |
+| --- | --- | --- | --- |
+| `0x00` | `0x0007_0900` | `0x2C` | `0x1331_0900` |
+| `0x04` | `0x7FFF_FFFF` | `0x30` | `0x0000_0408` |
+| `0x14` | `0xFFFF_FFFF` | `0x34` | `0x0024_207F` |
+| `0x18` | `0x0301_0000` | `0x74` | `0x0101_0104` |
+| `0x1C` | `0x1E2C_7CC8` | `0x84` | `0x0010_0000` |
+| `0x20` | `0x0000_0355` (model) | `0x98` | `0x0000_0015` |
+| `0x24` | `0x0000_1217` (revision) | `0xA4` | `0x0011_1104` |
+| `0x28` | `0x2018_0929` (date) | `0xA8` | `0x0300_3550` (product) |
+
+`0x00` to `0xFC` reads safely. A read of `0x640` to `0x6FC` hung the camera and it had to be power cycled, so don't read past `0x100` that way.
+
+With these values galcore accepts the chip. galcore's `irqLineVG` is 151, read from its arguments at `0x1_1775_A470 + 0x4C` on the camera.
+
+#### Front end
+
+The kernel half of galcore matches Vivante's MIT/GPL VG driver (6.4.11, `hal/kernel/archvg/`), so the front end follows it:
+
+- The driver writes `0x14` = `0xFFFF_FFFF` (interrupt enable), then a GPU address to `0x500` and a length in 64-bit units to `0x504`, which starts the front end.
+- Commands are FE 2.0, opcode in bits 31:28: `0` END (bits 4:0 an interrupt bit), `1`/`2` semaphore and stall, `3` STATE (count in 27:16, state index in 11:0, data follows, padded to 8 bytes), `4` DATA (count in 64-bit units, path data follows), `5` FETCH, `6` CALL, `7` RETURN, `8` NOP, `9` RESTART. Opcodes 4 and 8 aren't in the kernel driver; they come from the application's user half (`0x11CE8FCF0`, `0x11CE90690`) and the logged streams.
+- A STATE write to `0x0E01` is an EVENT: its bits 4:0 set an interrupt bit. END(13) closes every submit.
+- `0x10` holds the raised bits and reading it clears them.
+- GPU addresses with bit 31 set are DRAM offsets (`0xA3C9_A340` is `0x4_23C9_A340`). With bits 1:0 = 2 an address goes through the MMUv1 table at `0x400`: 32-bit entries, 4 KiB pages.
+
+#### VG pipe
+
+The pixel pipe's states (`0x0A00` to `0x0AC2`) come from the application's closed user half (`gcoVGHARDWARE`, `0x11CE88510` to `0x11CE92A90`), the enums in the MIT/GPL headers, and a check against a frame the camera drew. The ones the menu uses:
+
+| State | Use |
+| --- | --- |
+| `0A00` | Primitive (1 rectangle, 2/3 path), blend in 11:8, image mode in 14:12, paint type in 25:24 |
+| `0A02` | Solid colour, bytes R, G, B, A |
+| `0A10` to `0A13` | Target format, address, stride, size. Bit 16 clear means y grows upwards from the last row |
+| `0A18`, `0A1C`, `0A20` | Projective image matrix, in pixels to normalised image coordinates |
+| `0A24` to `0A2F` | Two sampler units (paint, image): format, swizzle, tiling, filter, address, stride, origin, size |
+| `0A34` | Masked word: quality (3 = 4x4 multisampling), fill rule, path data type |
+| `0A3B`, `0A3C` | Path coordinate scale and bias |
+| `0A40` to `0A45` | User to surface matrix |
+
+Path data is a byte stream: a command byte (low five bits are the OpenVG segment), then coordinates aligned to their size. Draws happen on DATA.
+
+The camera renders the menu into 960 x 640 window buffers with 32-bit pixels in R, G, B, A order (`0x1_24C9_A100` and `0x1_24EF_2100` on the console). A buffer read on the camera with the setup menu open matches the emulator's colours and layout. Anti-aliased edges have 16 coverage levels, which fits 4x4 multisampling. Exact rounding is still open.
+
+#### Scan-out
+
+The display task hands the window buffer to DISP1's graphics channels through `IM_DISP_Set_OSD_Area_Addr` (`0x11D395D30`): address at channel + `0x440`, stride at + `0x580`, size at + `0x400`, channels at `0x1648_6000` and `0x1648_7000`.
+
+The LCD's display task waits for a frame interrupt before it does any of this. `IM_DISP`'s handler (`0x11D397130`) maps interrupt flag bit 24 to cause `0x11`, whose callback (`0x11D367550`) wakes the task. The model raises it with vertical sync.
+
 
 The S9 firmware's UPD header carries the platform code `MC8259` and has 55 partitions. Compared to the S5II it has a larger `lut_data` partition, no `lut2_data`, `grid_data` or `music`, and an S9-only `dsh_adj` partition. The generation before the S5II (S1, S1H, S5) ran Linux; the S5II generation's images have no kernel or root filesystem partitions. The S9 still runs Linux, though: its kernel, device tree and both root file systems sit inside `program`. Details in [firmware.md](firmware.md).
 
@@ -192,7 +266,8 @@ With that line the kernel mounts the squashfs root read-only on device 31:0 and 
 | Touch controller, LCD driver, gyro, PMIC, codec parts | Board photos |
 | Sub-microcontroller part and UART | The application's UART task, or board photos |
 | Lens interface | A logic analyser on the mount contacts |
-| How keys and dials are read | The key scanning code, or probing the up/down counters on the camera |
+| GC355 rounding, gradients, masks, the FILTER and SUBTRACT blends | More frames read off the camera's window buffers, compared pixel by pixel |
+| How DISP1 blends its two graphics channels | Its blend registers, read over the console with a known frame on screen |
 | `loader2` and `loader3` in flash | A service-interface read of `0x2_0000` to `0x8_0000` |
 
 ## Sources
