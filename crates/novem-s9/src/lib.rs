@@ -6,6 +6,7 @@ pub mod card;
 pub mod controls;
 pub mod devices;
 pub mod fdt;
+pub mod ftl;
 pub mod install;
 pub mod machine;
 pub mod monitor;

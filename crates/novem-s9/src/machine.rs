@@ -3,14 +3,22 @@
 
 use std::sync::{Arc, Mutex};
 
+use novem_core::irq::{IrqLines, SharedIrqLines};
 use novem_core::{
     Aarch64, Aarch64Config, Bus, Cpu, CpuFault, Cycles, Framebuffer, Memory, RegionInfo, Scheduler,
     StubDevice, UnmappedPolicy,
 };
 
 use crate::boot::{self, BootError, BootOptions, LOADER2_LOAD, LoadedImage};
-use crate::controls::{InputEvent, InputState, ShutterStage};
-use crate::devices::{Gic, SharedSink, UartSink, UsioUart};
+use crate::controls::{Button, InputEvent, InputState, ShutterStage};
+use crate::devices::{
+    Apu, ApuWindow, CoreControl, DisplayController, DmaWindow, Gic, GpioBlock, I2cController,
+    NandController, NandDmaWindow, PanelLines, PinInputs, PmcAdc, Pro, RegisterFile, ReloadTimers,
+    Requester, ResetController, Rule, SambaZ, SharedCoreControl, SharedPanelLines, SharedPinInputs,
+    SharedSink, SpiController, SpiSlave, SystemController, SystemCounter, UartSink, UsioUart,
+    requester_value,
+};
+use crate::ftl::NandArray;
 use crate::spec;
 
 pub const FRAME_RATE: u64 = 60;
@@ -38,15 +46,38 @@ pub const UART_BASE: u64 = 0x0e70_0000;
 pub const UART_STRIDE: u64 = 0x10;
 /// Clock, reset and pin controllers, at the addresses the device tree gives.
 pub const CLOCK_BASE: u64 = 0x0d15_2000;
-pub const CLOCK_LEN: u64 = 0x3000;
+pub const CLOCK_LEN: u64 = 0x2000;
+/// The reset and clock-gate controller, which also releases the cores.
+pub const RESET_CTL_BASE: u64 = 0x0d15_4000;
+pub const RESET_CTL_LEN: u64 = 0x1000;
+/// Always-on power and clock control, from loader1's power-up sequence.
+pub const AON_POWER_BASE: u64 = 0x0dff_f000;
+pub const AON_CLOCK_BASE: u64 = 0x0dff_e000;
+pub const AON_LEN: u64 = 0x1000;
+/// The two DDR PHYs (16-bit registers at a 4-byte stride) and the four
+/// memory controllers at 0x11800000 + 0x800000 * n, with their broadcast
+/// window at 0x13800000. 0x11000000 takes PHY writes too.
+pub const DDR_PHY_BASE: u64 = 0x1000_0000;
+pub const DDR_PHY_STRIDE: u64 = 0x80_0000;
+pub const DDRC_BASE: u64 = 0x1100_0000;
+pub const DDRC_LEN: u64 = 0x281_0000;
+/// USIO channel n's receive and transmit interrupts: SPI 305 + n and
+/// 314 + n in the device tree.
+pub const USIO_RX_IRQ: u32 = 32 + 305;
+pub const USIO_TX_IRQ: u32 = 32 + 314;
+/// A ninth USIO channel in the always-on domain, entry 8 of the
+/// application's USIO base table at 0x11E4B1888. Its interrupts follow the
+/// same numbering as the other channels.
+pub const USIO8_BASE: u64 = 0x0de0_0000;
+/// The USIO channel loader1 and the application use to reach the system
+/// controller.
+pub const SYSCON_UART: u64 = 5;
 pub const RESET_BASE: u64 = 0x1ba0_0200;
 pub const RESET_LEN: u64 = 0xe00;
 pub const RESET2_BASE: u64 = 0x1bb0_0e00;
 pub const RESET2_LEN: u64 = 0x80;
 pub const PINCTRL_BASE: u64 = 0x0d15_1000;
 pub const PINCTRL_LEN: u64 = 0x1000;
-pub const PINCTRL2_BASE: u64 = 0x0c86_f000;
-pub const PINCTRL2_LEN: u64 = 0x1000;
 pub const PMC_PINCTRL_BASE: u64 = 0x0dff_b000;
 pub const PMC_PINCTRL_LEN: u64 = 0x1000;
 pub const PMC_EXIU_BASE: u64 = 0x0dff_3000;
@@ -58,6 +89,236 @@ pub const NAND_BASE: u64 = 0x1980_0000;
 pub const NAND_LEN: u64 = 0x1_0000;
 pub const SDMA_BASE: u64 = 0x1900_0000;
 pub const SDMA_LEN: u64 = 0x1_0000;
+/// On-chip SRAM. loader1 links at 0x08200000 and keeps its stacks up to
+/// 0x0840E1A0; the application's core-release word is at 0x0840FFF0. The
+/// real extent is unknown.
+pub const SRAM_BASE: u64 = 0x0800_0000;
+pub const SRAM_SIZE: u64 = 0x42_0000;
+/// The image pipeline's PRO block (`IM_PRO` in the application). Only the
+/// unit trigger registers are modelled.
+pub const PRO_BASE: u64 = 0x1600_0000;
+pub const PRO_LEN: u64 = 0x40_0000;
+/// PRO units that finish a job as soon as it starts, with their idle
+/// status.
+/// - F_B2R, three at 0x220800: writing 0x100 starts one, and
+///   `IM_B2R_F_B2R_Start` (0x11D383240) refuses unless bits 8-9 read 2.
+const PRO_ONE_SHOT: &[(u64, u64)] = &[(0x220800, 0x200), (0x221800, 0x200), (0x222800, 0x200)];
+/// The sensor-top interrupt; the application's table lists it as 182.
+pub const PRO_SENTOP_IRQ: u32 = 181;
+/// PRO trigger registers as (first offset, stride, units), read out of the
+/// application's IM_PRO accessors: each status getter masks a register with
+/// 3, and its wrapper adds a per-unit stride after a bounds check.
+const PRO_TRIGGERS: &[(u64, u64, u64)] = &[
+    (0x800, 0x100, 4),
+    (0xc00, 0x200, 4),
+    (0x2404, 0x100, 4),
+    (0x2804, 0x100, 2),
+    (0x2a00, 0x100, 2),
+    (0x2c00, 0x100, 4),
+    (0x3000, 0x200, 4),
+    (0x3800, 0x100, 8),
+    (0x6800, 0x100, 8),
+    (0x7000, 0x100, 8),
+    (0x7800, 0x800, 14),
+    (0xe800, 0x100, 4),
+    (0x26000, 0x100, 4),
+    (0x30200, 0x1000, 8),
+    (0x30300, 0x1000, 8),
+    (0x30400, 0x1000, 8),
+    (0x30600, 0x1000, 8),
+    (0x30700, 0x1000, 8),
+    (0x100100, 0x8000, 3),
+    (0x100200, 0x8000, 3),
+    (0x100400, 0x8000, 3),
+    (0x100b00, 0x8000, 3),
+    (0x102000, 0x8000, 3),
+    (0x102200, 0x8000, 3),
+    (0x102b00, 0x8000, 3),
+    (0x102c00, 0x8000, 3),
+    (0x102f00, 0x8000, 3),
+    (0x103000, 0x8000, 3),
+    (0x103400, 0x8000, 3),
+    (0x107804, 0x8000, 3),
+    (0x200200, 0x8000, 3),
+    (0x200300, 0x8000, 3),
+    (0x200800, 0x8000, 3),
+    (0x201400, 0x8000, 3),
+    (0x201800, 0x8000, 3),
+    (0x207804, 0x8000, 3),
+    (0x4000, 0x100, 24),
+    (0x5800, 0x100, 16),
+    (0x26a00, 0x100, 6),
+    // B2B, three instances 0x8000 apart: getters 0x11D3B1870 to 0x11D3B34A0.
+    (0x201000, 0x8000, 3),
+    (0x201100, 0x8000, 3),
+    (0x201200, 0x8000, 3),
+    (0x201900, 0x8000, 3),
+    (0x201c00, 0x8000, 3),
+    (0x202a00, 0x8000, 3),
+    (0x202b00, 0x8000, 3),
+    (0x202c00, 0x8000, 3),
+    (0x202d00, 0x8000, 3),
+    (0x202f00, 0x8000, 3),
+    (0x203000, 0x8000, 3),
+    (0x203100, 0x8000, 3),
+    (0x203200, 0x8000, 3),
+    (0x203300, 0x8000, 3),
+    (0x203400, 0x8000, 3),
+    (0x203600, 0x8000, 3),
+    (0x203700, 0x8000, 3),
+    (0x203800, 0x8000, 3),
+    (0x203900, 0x8000, 3),
+    (0x203a00, 0x8000, 3),
+    (0x203b00, 0x8000, 3),
+    (0x203c00, 0x8000, 3),
+    (0x220004, 0, 1),
+    (0x220a80, 0x1000, 4),
+    (0x220c00, 0x1000, 4),
+    (0x240008, 0x2000, 4),
+    (0x240408, 0x2000, 4),
+    (0x240808, 0x2000, 4),
+    // SRO RAM triggers, checked at 0x11D3C9350.
+    (0x103e00, 0x8000, 3),
+    (0x103f00, 0x8000, 3),
+    // TDNR: getters at 0x11D3797B0 and 0x11D37BE50.
+    (0x2c0004, 0x1000, 2),
+    (0x2c0804, 0x1000, 2),
+    (0x2d0050, 0, 1),
+    (0x301100, 0x8_0000, 2),
+    (0x301200, 0x8_0000, 2),
+];
+/// Top-level sync generators, named `SSG` in the application's register
+/// dump table.
+pub const SSG_BASE: u64 = 0x0d15_6000;
+pub const SSG_LEN: u64 = 0x1000;
+/// The 32-bit reload timers. Their input clock is 54 MHz: the application
+/// reads it from a table of 54, 27, 18 and 13.5 MHz indexed by bits 30:28 of
+/// the clock register at 0x0D152024, which read as zero. Channel n raises
+/// interrupt 247 + n: the device tree gives channel 10 (`timer@e0000a0`)
+/// SPI 225, and the application enables interrupt 259 when it starts
+/// channel 12.
+pub const TIMER32_BASE: u64 = 0x0e00_0000;
+pub const TIMER32_LEN: u64 = 0x1000;
+pub const TIMER32_HZ: u64 = 54_000_000;
+pub const TIMER32_FIRST_IRQ: u32 = 247;
+/// Where the NAND controller's DRAM DMA window is set (loader1 at
+/// 0x082077F0).
+pub const NAND_DMA_WINDOW: u64 = 0x1404_00b0;
+/// The NAND controller's interrupt: SPI 199 in the device tree.
+pub const NAND_IRQ: u32 = 32 + 199;
+/// The memory-mapped system counter the application reads.
+pub const COUNTER_BASE: u64 = 0x0d14_0000;
+pub const COUNTER_LEN: u64 = 0x1000;
+/// On-chip RAM the application keeps its NAND page buffers in: the
+/// controller DMAs a page to 0x1800_2200 and the CPU reads its spare bytes
+/// at 0x1800_2A00; the driver also uses 0x1800_6000 and 0x1800_7000. The
+/// real size is unknown.
+pub const NF_SRAM_BASE: u64 = 0x1800_0000;
+pub const NF_SRAM_SIZE: u64 = 0x1_0000;
+/// The always-on ADC and its interrupt, entry 10 of the application's
+/// interrupt table at 0x10FAD8400.
+pub const PMC_ADC_BASE: u64 = 0x0dff_5000;
+pub const PMC_ADC_LEN: u64 = 0x1000;
+pub const PMC_ADC_IRQ: u32 = 394;
+/// The image-stabiliser DSP: control registers, then its data and code
+/// memory as the host sees them.
+pub const APU_CONTROL_BASE: u64 = 0x0df8_0000;
+pub const APU_CONTROL_LEN: u64 = 0x1000;
+pub const APU_DATA_BASE: u64 = 0x1e00_0000;
+pub const APU_CODE_BASE: u64 = 0x1e20_0000;
+/// The I2C controllers, as the application's `DD_I2C` base table at
+/// 0x11E4B2FB0 lists them, and their interrupts (SPI 236 onwards in the
+/// device tree).
+pub const I2C_BASES: [u64; 4] = [0x0e00_5000, 0x0e00_5400, 0x0e00_5800, 0x0dff_7000];
+pub const I2C_LEN: u64 = 0x400;
+pub const I2C_FIRST_IRQ: u32 = 268;
+/// Pin levels a working camera body presents to the SoC.
+/// - Pin 2 (the application's GPIO 2) high: the key scan at 0x11CACB3B0
+///   treats it low for over a second as a fault and raises message 0x4A.
+pub const CAMERA_PIN_LEVELS: &[(u32, bool)] = &[
+    (2, true),
+    (CONTROL_DIAL_PULSE_PIN, true),
+    (SHUTTER_HALF_PIN, true),
+    (SHUTTER_FULL_PIN, true),
+    (VIDEO_REC_PIN, true),
+    (EXPOSURE_COMP_PIN, true),
+];
+/// Buttons on SoC pins, each pulled low while pressed. The key scan reads
+/// them through the GPIO API (0x11CB52D20) and its logical pin table
+/// (0x11E1BB9F0): logical 0x7A is the shutter's half-press switch, 0x79
+/// the full press, 0x7B video REC and 0x4B exposure compensation.
+pub const SHUTTER_HALF_PIN: u32 = 178;
+pub const SHUTTER_FULL_PIN: u32 = 177;
+pub const VIDEO_REC_PIN: u32 = 179;
+pub const EXPOSURE_COMP_PIN: u32 = 112;
+/// The main pin controller's interrupt unit, its second `reg` in Linux's
+/// device tree. The application numbers its inputs 16 to 31 and registers
+/// their handlers at interrupts 91 to 106 (0x11CCD5080).
+pub const EXIU_BASE: u64 = 0x0c86_f000;
+pub const EXIU_LEN: u64 = 0x1000;
+pub const EXIU_IRQ: u32 = 91;
+/// The control dial. Its handler (0x11CCD4BE0, interrupt 99, so input 8)
+/// counts a detent when pin 141 is low and takes the direction from pin
+/// 198: low is +1.
+pub const CONTROL_DIAL_EXIU_INPUT: u32 = 8;
+pub const CONTROL_DIAL_PULSE_PIN: u32 = 141;
+pub const CONTROL_DIAL_DIRECTION_PIN: u32 = 198;
+/// SPI controllers, per Linux's device tree. SambaZ sits on channel 1.
+pub const SPI_BASES: [u64; 3] = [0x0f00_0000, 0x0f00_1000, 0x0f00_2000];
+pub const SPI_LEN: u64 = 0x1000;
+/// The three display controllers and their first interrupt.
+pub const DISPLAY_BASE: u64 = 0x1648_0000;
+pub const DISPLAY_IRQ: u32 = 140;
+/// DISP1's graphics channels, offsets from `DISPLAY_BASE`. The application
+/// puts the GPU's window buffer address in GRSA (`IM_DISP_Set_OSD_Area_Addr`,
+/// 0x11D395D30, writes channel base + 0x440 + 8 * area).
+const LCD_GRAPHICS_CHANNELS: [u64; 2] = [0x6000, 0x7000];
+const GRAPHICS_TRIGGER: u64 = 0x100;
+const GRAPHICS_SIZE: u64 = 0x400;
+const GRAPHICS_ADDRESS: u64 = 0x440;
+const GRAPHICS_STRIDE: u64 = 0x580;
+/// The Vivante GPU (`galcore` in the application). Its register window,
+/// 0x800 bytes, sits in the driver's literal pool at 0x11CE67F98.
+pub const GPU_BASE: u64 = 0x16E0_0000;
+pub const GPU_LEN: u64 = 0x800;
+/// galcore's `irqLineVG`, read from its arguments at 0x11775A470 + 0x4C on
+/// the camera.
+pub const GPU_IRQ: u32 = 151;
+/// Read-only identity and feature words, read over the USB console from a
+/// running S9 (firmware 2.1). Model 0x355, revision 0x1217: a GC355 VG core.
+pub const GPU_IDENTITY: &[(u64, u32)] = &[
+    (0x18, 0x0301_0000),
+    (0x1C, 0x1E2C_7CC8),
+    (0x20, 0x0000_0355),
+    (0x24, 0x0000_1217),
+    (0x28, 0x2018_0929),
+    (0x2C, 0x1331_0900),
+    (0x30, 0x0000_0408),
+    (0x34, 0x0024_207F),
+    (0x74, 0x0101_0104),
+    (0x84, 0x0010_0000),
+    (0x98, 0x0000_0015),
+    (0xA4, 0x0011_1104),
+    (0xA8, 0x0300_3550),
+    (0xE8, 0x0000_0000),
+];
+/// `IM_RDMA`: three channels 0x400 apart, each with a trigger at +0x100
+/// that `IM_RDMA_Init` (0x11D3E3B50) wants stopped.
+pub const RDMA_BASE: u64 = 0x164C_0000;
+pub const RDMA_LEN: u64 = 0x1000;
+/// The address converters (`iefw:[addrconv]` in `app_image`), from the
+/// base table at 0x10F9D34F8: sixteen instances from 0x16640000. Port n's
+/// trigger sits at +0x1000 + 0x400 * n; starting one writes 1 << n to +0x28
+/// and 1 to the trigger, and the driver (0x10F94FB20) then wants the
+/// trigger to read 2 or 3.
+pub const ADDRCONV_BASE: u64 = 0x1664_0000;
+pub const ADDRCONV_LEN: u64 = 0x6_0000;
+const ADDRCONV_INSTANCES: [u64; 16] = [
+    0x0, 0x8000, 0x1_0000, 0x1_8000, 0x2_0000, 0x4_0000, 0x4_2000, 0x4_4000, 0x4_6000, 0x4_8000,
+    0x4_a000, 0x4_c000, 0x4_e000, 0x5_0000, 0x5_2000, 0x5_4000,
+];
+pub const DETECT_BASE: u64 = 0x1717_0000;
+pub const DETECT_LEN: u64 = 0x1_0000;
 /// Generic timer rate. U-Boot writes it to CNTFRQ_EL0 on entry.
 pub const COUNTER_HZ: u64 = 24_000_000;
 
@@ -91,6 +352,8 @@ pub struct Status {
     pub run_state: RunState,
     pub frames: u64,
     pub cycles: Cycles,
+    /// Instructions all cores have run.
+    pub instructions: u64,
     pub pc: Option<u64>,
     pub regions: Vec<RegionInfo>,
     pub unmapped_accesses: usize,
@@ -101,17 +364,47 @@ enum Event {
     VBlank,
 }
 
+/// Cycles each core runs before the machine moves to the next one.
+pub const SLICE_CYCLES: Cycles = 2_000;
+
+#[derive(Debug)]
+struct Core {
+    cpu: Box<dyn Cpu>,
+    /// Running straight after power-on, rather than waiting to be started.
+    starts_running: bool,
+    /// Address and exception level the core starts at after power-on, for
+    /// cores a loader hands over to. `None` keeps the core's reset vector.
+    entry: Option<(u64, u8)>,
+    running: bool,
+}
+
+/// What a round of slices did.
+#[derive(Debug, Clone, Copy, Default)]
+struct Round {
+    ran: bool,
+    instructions: u64,
+}
+
 #[derive(Debug)]
 pub struct Machine {
     config: MachineConfig,
     bus: Bus,
-    cpu: Option<Box<dyn Cpu>>,
+    cores: Vec<Core>,
     scheduler: Scheduler<Event>,
     input: InputState,
     lcd: Framebuffer,
     frames: u64,
     halted: Option<String>,
     console: SharedSink,
+    lines: SharedIrqLines,
+    requester: Requester,
+    core_control: SharedCoreControl,
+    panel: SharedPanelLines,
+    pins: SharedPinInputs,
+    /// Pin levels to drive later, as (cycle, pin, high): dial detents.
+    pin_changes: std::collections::VecDeque<(Cycles, u32, bool)>,
+    /// How far the current run goes; idle skips stop there.
+    horizon: Cycles,
 }
 
 impl Default for Machine {
@@ -120,16 +413,105 @@ impl Default for Machine {
     }
 }
 
-fn map_hardware(bus: &mut Bus, console: &SharedSink) {
+/// Blocks loader1 waits on while it powers the chip up and trains the
+/// DRAM. Each rule is the condition loader1's poll loop needs, read from its
+/// code: a request bit the hardware clears, a status that mirrors a
+/// command, or a done flag.
+fn map_boot_blocks(bus: &mut Bus, core_control: &SharedCoreControl) {
+    bus.map_device(
+        "reset-ctl",
+        RESET_CTL_BASE,
+        RESET_CTL_LEN,
+        Box::new(ResetController::new(core_control.clone(), 1)),
+    )
+    .expect("reset-ctl");
+    // Power domain n is up when bits 5:4 of +0x0C echo the domain number
+    // written with 0xAA00 to +0x00 (loader1 at 0x08201850).
+    let power = RegisterFile::new("aon-power")
+        .rule(0x0C, Rule::Computed(|regs| (regs.value(0x00) & 3) << 4));
+    bus.map_device("aon-power", AON_POWER_BASE, AON_LEN, Box::new(power))
+        .expect("aon-power");
+    let clock = RegisterFile::new("aon-clock").rule(0x30, Rule::SelfClearing(1));
+    bus.map_device("aon-clock", AON_CLOCK_BASE, AON_LEN, Box::new(clock))
+        .expect("aon-clock");
+    for index in 0..2u64 {
+        // The PHY training firmware's mailbox: +0x340010 bit 0 reads 0
+        // while a message waits, +0x3400C8 holds it (7, training done),
+        // and the loader acknowledges by writing 0 to +0x3400C4 and then 1.
+        let phy = RegisterFile::new(format!("ddr-phy{index}"))
+            .reset_value(0x34_00C4, 1)
+            .rule(
+                0x34_0010,
+                Rule::Computed(|regs| u64::from(regs.value(0x34_00C4) == 0)),
+            )
+            .rule(0x34_00C8, Rule::Fixed(7))
+            .rule(0x34_00D0, Rule::Fixed(0));
+        bus.map_device(
+            format!("ddr-phy{index}"),
+            DDR_PHY_BASE + index * DDR_PHY_STRIDE,
+            DDR_PHY_STRIDE,
+            Box::new(phy),
+        )
+        .expect("ddr-phy");
+    }
+    // Memory controllers: +0x7458 bit 0 is ready, and +0x7940 bit 4 follows
+    // the self-refresh request written to the broadcast +0x7800.
+    const BROADCAST_REQUEST: u64 = 0x13807800 - DDRC_BASE;
+    let mut ddrc = RegisterFile::new("ddrc");
+    for index in 0..4u64 {
+        let base = 0x11800000 - DDRC_BASE + index * DDR_PHY_STRIDE;
+        ddrc = ddrc.rule(base + 0x7458, Rule::Fixed(1)).rule(
+            base + 0x7940,
+            Rule::Computed(|regs| {
+                if regs.value(BROADCAST_REQUEST) == 0x100 {
+                    1 << 4
+                } else {
+                    0
+                }
+            }),
+        );
+    }
+    bus.map_device("ddrc", DDRC_BASE, DDRC_LEN, Box::new(ddrc))
+        .expect("ddrc");
+}
+
+struct Wiring<'a> {
+    console: &'a SharedSink,
+    lines: &'a SharedIrqLines,
+    requester: &'a Requester,
+    core_control: &'a SharedCoreControl,
+    panel: &'a SharedPanelLines,
+    pins: &'a SharedPinInputs,
+    cpu_hz: u64,
+}
+
+fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
+    let Wiring {
+        console,
+        lines,
+        requester,
+        core_control,
+        panel,
+        pins,
+        cpu_hz,
+    } = wiring;
     bus.map_memory("dram", DRAM_BASE, Memory::sparse_ram(DRAM_SIZE as usize))
         .expect("dram");
     bus.map_memory("low-ram", LOW_RAM_BASE, Memory::ram(LOW_RAM_SIZE as usize))
         .expect("low ram");
+    bus.map_memory("sram", SRAM_BASE, Memory::ram(SRAM_SIZE as usize))
+        .expect("sram");
+    bus.map_memory("nf-sram", NF_SRAM_BASE, Memory::ram(NF_SRAM_SIZE as usize))
+        .expect("nf-sram");
     bus.map_device(
         "gic",
         GIC_BASE,
         GIC_LEN,
-        Box::new(Gic::new("gic", &[0, 1, 2, 3])),
+        Box::new(
+            Gic::new("gic", &[0, 1, 2, 3])
+                .with_lines(lines.clone())
+                .with_requester(requester.clone()),
+        ),
     )
     .expect("gic");
     bus.map_device(
@@ -139,23 +521,224 @@ fn map_hardware(bus: &mut Bus, console: &SharedSink) {
         Box::new(Gic::redistributor_only("gic-loader", 3)),
     )
     .expect("gic-loader");
+    bus.map_device(
+        "counter",
+        COUNTER_BASE,
+        COUNTER_LEN,
+        Box::new(SystemCounter::new("counter", cpu_hz, COUNTER_HZ)),
+    )
+    .expect("counter");
+    // PRO: unit triggers plus the sensor-top sync generators' vertical sync.
+    bus.map_device(
+        "pro",
+        PRO_BASE,
+        PRO_LEN,
+        Box::new(Pro::new(
+            "pro",
+            PRO_TRIGGERS,
+            PRO_ONE_SHOT,
+            lines.clone(),
+            PRO_SENTOP_IRQ,
+            cpu_hz / FRAME_RATE,
+        )),
+    )
+    .expect("pro");
+    // 0x0D153080 bits 2:0 are a request the hardware clears.
+    let clock = RegisterFile::new("clock").rule(0x1080, Rule::SelfClearing(7));
+    bus.map_device("clock", CLOCK_BASE, CLOCK_LEN, Box::new(clock))
+        .expect("clock");
+    // The top-level sync generators (`dd_ssg.c`): same trigger convention,
+    // 32 channels at 0x400 + 0x20 * n.
+    let mut ssg = RegisterFile::new("ssg");
+    for channel in 0..32u64 {
+        let trigger = 0x400 + 0x20 * channel;
+        ssg = ssg
+            .reset_value(trigger, 2)
+            .rule(trigger, Rule::OnWrite(|v| if v & 3 == 1 { 1 } else { 2 }));
+    }
+    bus.map_device("ssg", SSG_BASE, SSG_LEN, Box::new(ssg))
+        .expect("ssg");
+    bus.map_device(
+        "timer32",
+        TIMER32_BASE,
+        TIMER32_LEN,
+        Box::new(ReloadTimers::new(
+            "timer32",
+            cpu_hz,
+            TIMER32_HZ,
+            lines.clone(),
+            TIMER32_FIRST_IRQ,
+        )),
+    )
+    .expect("timer32");
     for index in 0..8u64 {
         let name = format!("uart{index}");
+        let mut uart = UsioUart::new(name.clone(), console.clone()).with_irqs(
+            lines.clone(),
+            USIO_RX_IRQ + index as u32,
+            USIO_TX_IRQ + index as u32,
+        );
+        if index == SYSCON_UART {
+            uart = uart.with_peer(Box::new(SystemController::new(panel.clone())));
+        }
         bus.map_device(
-            name.clone(),
+            name,
             UART_BASE + index * UART_STRIDE,
             UART_STRIDE,
-            Box::new(UsioUart::new(name, console.clone())),
+            Box::new(uart),
         )
         .expect("uart");
     }
+    bus.map_device(
+        "uart8",
+        USIO8_BASE,
+        UART_STRIDE,
+        Box::new(UsioUart::new("uart8", console.clone()).with_irqs(
+            lines.clone(),
+            USIO_RX_IRQ + 8,
+            USIO_TX_IRQ + 8,
+        )),
+    )
+    .expect("uart8");
+    bus.map_device(
+        "pmc-adc",
+        PMC_ADC_BASE,
+        PMC_ADC_LEN,
+        Box::new(PmcAdc::new("pmc-adc", lines.clone(), PMC_ADC_IRQ)),
+    )
+    .expect("pmc-adc");
+    // An unnamed block at 0x17170000 whose results the application reads
+    // as 64 detection entries (0x11CCE4AE0). Writing bit 13 of +0x2000
+    // starts it and the application waits for the bit to clear.
+    let detect = RegisterFile::new("detect").rule(0x2000, Rule::SelfClearing(1 << 13));
+    bus.map_device("detect", DETECT_BASE, DETECT_LEN, Box::new(detect))
+        .expect("detect");
+    let mut rdma = RegisterFile::new("rdma");
+    for channel in 0..3 {
+        let trigger = 0x100 + 0x400 * channel;
+        rdma = rdma
+            .reset_value(trigger, 2)
+            .rule(trigger, Rule::OnWrite(|v| if v & 3 == 1 { 1 } else { 2 }));
+    }
+    bus.map_device("rdma", RDMA_BASE, RDMA_LEN, Box::new(rdma))
+        .expect("rdma");
+    let mut addrconv = RegisterFile::new("addrconv");
+    for (index, base) in ADDRCONV_INSTANCES.iter().enumerate() {
+        let end = ADDRCONV_INSTANCES
+            .get(index + 1)
+            .copied()
+            .unwrap_or(ADDRCONV_LEN);
+        for port in 0..20 {
+            let trigger = base + 0x1000 + 0x400 * port;
+            if trigger >= end {
+                break;
+            }
+            addrconv = addrconv
+                .reset_value(trigger, 2)
+                .rule(trigger, Rule::OnWrite(|v| if v & 3 == 1 { 3 } else { 2 }));
+        }
+    }
+    bus.map_device("addrconv", ADDRCONV_BASE, ADDRCONV_LEN, Box::new(addrconv))
+        .expect("addrconv");
+    // GPU: galcore's reset loop sets and clears the soft reset in +0x0,
+    // then wants +0x4 to report every unit idle and bits 16-17 of +0x0
+    // (3D and 2D idle) set.
+    let gpu = crate::devices::Gc355::new(
+        "gpu",
+        GPU_IDENTITY,
+        Box::new(crate::devices::VgRenderer::new()),
+        lines.clone(),
+        GPU_IRQ,
+    );
+    bus.map_device("gpu", GPU_BASE, GPU_LEN, Box::new(gpu))
+        .expect("gpu");
+    bus.map_device(
+        "display",
+        DISPLAY_BASE,
+        crate::devices::display::STRIDE * crate::devices::display::INSTANCES as u64,
+        Box::new(DisplayController::new(
+            "display",
+            lines.clone(),
+            DISPLAY_IRQ,
+            cpu_hz / FRAME_RATE,
+        )),
+    )
+    .expect("display");
+    // GPIO data registers: one per 16 pins, from the application's table
+    // at 0x11E576A80.
+    let pmc_ports = vec![(0x0, 0), (0x4, 16), (0xc, 32)];
+    let ports = (0..22)
+        .map(|n| (0x10 + 4 * n, 48 + 16 * n as u32))
+        .collect();
+    for (name, base, len, ports) in [
+        ("pmc-pinctrl", PMC_PINCTRL_BASE, PMC_PINCTRL_LEN, pmc_ports),
+        ("pinctrl", PINCTRL_BASE, PINCTRL_LEN, ports),
+    ] {
+        bus.map_device(
+            name,
+            base,
+            len,
+            Box::new(GpioBlock::new(name, ports, pins.clone())),
+        )
+        .expect(name);
+    }
+    bus.map_device(
+        "exiu",
+        EXIU_BASE,
+        EXIU_LEN,
+        Box::new(crate::devices::Exiu::new(
+            "exiu",
+            vec![(CONTROL_DIAL_EXIU_INPUT, CONTROL_DIAL_PULSE_PIN)],
+            pins.clone(),
+            lines.clone(),
+            EXIU_IRQ,
+        )),
+    )
+    .expect("exiu");
+    for (channel, base) in SPI_BASES.into_iter().enumerate() {
+        let name = format!("spi{channel}");
+        let slave: Option<Box<dyn SpiSlave>> = match channel {
+            1 => Some(Box::new(SambaZ::new())),
+            _ => None,
+        };
+        bus.map_device(
+            name.clone(),
+            base,
+            SPI_LEN,
+            Box::new(SpiController::new(name, slave)),
+        )
+        .expect("spi");
+    }
+    for (channel, base) in I2C_BASES.into_iter().enumerate() {
+        let name = format!("i2c{channel}");
+        let controller =
+            I2cController::new(name.clone(), lines.clone(), I2C_FIRST_IRQ + channel as u32);
+        bus.map_device(name, base, I2C_LEN, Box::new(controller))
+            .expect("i2c");
+    }
+    let apu = crate::devices::apu::shared();
+    for (window, base, len) in [
+        (ApuWindow::Control, APU_CONTROL_BASE, APU_CONTROL_LEN),
+        (
+            ApuWindow::Data,
+            APU_DATA_BASE,
+            crate::devices::apu::MEMORY_LEN,
+        ),
+        (
+            ApuWindow::Code,
+            APU_CODE_BASE,
+            crate::devices::apu::MEMORY_LEN,
+        ),
+    ] {
+        let device = Apu::new(apu.clone(), window);
+        let name = novem_core::device::Device::name(&device).to_owned();
+        bus.map_device(name, base, len, Box::new(device))
+            .expect("apu");
+    }
+    map_boot_blocks(bus, core_control);
     for (name, base, len) in [
-        ("clock", CLOCK_BASE, CLOCK_LEN),
         ("reset", RESET_BASE, RESET_LEN),
         ("reset2", RESET2_BASE, RESET2_LEN),
-        ("pinctrl", PINCTRL_BASE, PINCTRL_LEN),
-        ("pinctrl2", PINCTRL2_BASE, PINCTRL2_LEN),
-        ("pmc-pinctrl", PMC_PINCTRL_BASE, PMC_PINCTRL_LEN),
         ("pmc-exiu", PMC_EXIU_BASE, PMC_EXIU_LEN),
         ("sdhci", SDHCI_BASE, SDHCI_LEN),
         ("nand", NAND_BASE, NAND_LEN),
@@ -172,18 +755,57 @@ impl Machine {
         scheduler.schedule_in(config.cpu_hz / FRAME_RATE, Event::VBlank);
         let mut bus = Bus::new(config.unmapped_policy);
         let console: SharedSink = Arc::new(Mutex::new(UartSink::default()));
-        map_hardware(&mut bus, &console);
+        let lines = IrqLines::new();
+        let requester: Requester = Arc::new(std::sync::atomic::AtomicU8::new(0x80));
+        let core_control = CoreControl::new();
+        let panel: SharedPanelLines = Arc::new(Mutex::new(PanelLines::default()));
+        let pins: SharedPinInputs = Arc::new(Mutex::new(PinInputs::default()));
+        map_hardware(
+            &mut bus,
+            Wiring {
+                console: &console,
+                lines: &lines,
+                requester: &requester,
+                core_control: &core_control,
+                panel: &panel,
+                pins: &pins,
+                cpu_hz: config.cpu_hz,
+            },
+        );
         Self {
             config,
             bus,
-            cpu: None,
+            cores: Vec::new(),
             scheduler,
             input: InputState::default(),
             lcd: Framebuffer::new(spec::LCD.width, spec::LCD.height),
             frames: 0,
             halted: None,
             console,
+            lines,
+            requester,
+            core_control,
+            panel,
+            pins,
+            pin_changes: std::collections::VecDeque::new(),
+            horizon: Cycles::MAX,
         }
+    }
+
+    /// Levels on the SoC's GPIO pins driven from outside.
+    pub fn pin_inputs(&self) -> SharedPinInputs {
+        self.pins.clone()
+    }
+
+    /// The pins the system controller reads: buttons, mode dial, battery
+    /// and its clock.
+    pub fn panel_lines(&self) -> SharedPanelLines {
+        self.panel.clone()
+    }
+
+    /// The interrupt lines peripherals drive.
+    pub fn irq_lines(&self) -> SharedIrqLines {
+        self.lines.clone()
     }
 
     /// The shared console output every UART writes into.
@@ -241,50 +863,198 @@ impl Machine {
             ..Aarch64Config::default()
         });
         cpu.set_reset_vector(LOADER2_LOAD);
-        self.cpu = Some(Box::new(cpu));
+        self.cores = vec![Core {
+            cpu: Box::new(cpu),
+            starts_running: true,
+            entry: None,
+            running: true,
+        }];
         self.halted = None;
         Ok(loaded)
     }
 
-    /// Steps the CPU once and services whatever is due at the new time.
-    /// `Ok(None)` means there is nothing left to step: no core, or a core
-    /// that shut down. A fault leaves the machine halted.
-    fn step_once(&mut self) -> Result<Option<Cycles>, CpuFault> {
-        let Some(cpu) = self.cpu.as_mut() else {
-            return Ok(None);
-        };
-        let cycles = match cpu.step(&mut self.bus, self.scheduler.now()) {
-            Ok(cycles) => cycles,
-            Err(CpuFault::Shutdown { reason }) => {
-                self.halted = Some(reason);
-                return Ok(None);
+    /// Boots the whole camera from a full flash image, the way the boot ROM
+    /// does: loader1 from the first flash block goes into on-chip SRAM and
+    /// core 0 runs it at EL3. Loader1 trains the DRAM, loads the
+    /// application from NAND, releases cores 1 and 2 into it, and starts
+    /// core 3 in U-Boot when the application asks over PSCI.
+    pub fn boot_camera(&mut self, flash: &[u8]) -> Result<Vec<LoadedImage>, BootError> {
+        let loader = boot::Loader1Header::parse(flash)?;
+        let code = flash
+            .get(loader.offset..loader.offset + loader.size)
+            .ok_or(BootError::Loader1("loader1 runs past the image"))?;
+        let fail = |err: novem_core::BusError| BootError::Device(err.to_string());
+        self.bus.load(loader.load, code).map_err(fail)?;
+        if let Ok(mut pins) = self.pins.lock() {
+            for (pin, high) in CAMERA_PIN_LEVELS {
+                pins.set(*pin, *high);
             }
-            Err(fault) => {
-                self.halted = Some(fault.to_string());
-                return Err(fault);
+        }
+        self.bus.unmap("nand");
+        self.bus.unmap("nand-dma-window");
+        let window = DmaWindow::default();
+        let nand = NandController::new(
+            "nand",
+            NandArray::from_image(flash.to_vec()),
+            window.clone(),
+            self.lines.clone(),
+            NAND_IRQ,
+        );
+        self.bus
+            .map_device("nand", NAND_BASE, NAND_LEN, Box::new(nand))
+            .map_err(fail)?;
+        self.bus
+            .map_device(
+                "nand-dma-window",
+                NAND_DMA_WINDOW,
+                8,
+                Box::new(NandDmaWindow::new(window)),
+            )
+            .map_err(fail)?;
+        // The firmware drives many blocks nobody has modelled yet; let them
+        // hold what it writes, like `StubDevice`.
+        if self.bus.policy() == UnmappedPolicy::Log {
+            self.bus.set_policy(UnmappedPolicy::Latch);
+        }
+        self.cores.clear();
+        for affinity in 0..4u64 {
+            let mut cpu = Aarch64::new(Aarch64Config {
+                affinity,
+                cpu_hz: self.config.cpu_hz,
+                counter_hz: COUNTER_HZ,
+                ..Aarch64Config::default()
+            });
+            let entry = (loader.entry, 3);
+            let starts_running = affinity == 0;
+            if starts_running {
+                cpu.start_at(&mut self.bus, entry.0, entry.1);
             }
-        };
-        self.scheduler.advance_by(cycles.max(1));
-        self.drain_events();
-        Ok(Some(cycles))
+            self.cores.push(Core {
+                cpu: Box::new(cpu),
+                starts_running,
+                entry: Some(entry),
+                running: starts_running,
+            });
+        }
+        self.core_control.take_releases();
+        self.halted = None;
+        Ok(vec![LoadedImage {
+            index: 0,
+            load: loader.load,
+            size: loader.size as u64,
+        }])
     }
 
-    /// Runs at most `count` instructions while the machine is powered, for
-    /// frontends that share the machine with a user interface. Stops early on
-    /// a halt, so a caller can come back for the next slice.
+    /// Starts the cores the reset controller released, and handles a chip
+    /// reset request.
+    fn service_core_control(&mut self) {
+        let released = self.core_control.take_releases();
+        for index in 0..self.cores.len() {
+            if released & (1 << index) == 0 {
+                continue;
+            }
+            let core = &mut self.cores[index];
+            if let Some((pc, el)) = core.entry {
+                core.cpu.start_at(&mut self.bus, pc, el);
+                core.running = true;
+            }
+        }
+        if self.core_control.take_chip_reset() {
+            self.halted = Some("the firmware reset the chip".to_owned());
+        }
+    }
+
+    /// Runs every started core for one slice, then moves machine time on by
+    /// the slice and services whatever came due. A fault leaves the machine
+    /// halted.
+    /// When every core sleeps, the first cycle anything can happen: a core
+    /// timer, a device, a scheduled event or a queued pin change, but no
+    /// later than the horizon the caller runs to.
+    fn idle_until(&self, start: Cycles) -> Cycles {
+        let cores = self
+            .cores
+            .iter()
+            .filter(|core| core.running)
+            .filter_map(|core| core.cpu.wake_at());
+        let pins = self.pin_changes.front().map(|&(due, _, _)| due);
+        cores
+            .chain(self.bus.next_device_event())
+            .chain(self.scheduler.next_deadline())
+            .chain(pins)
+            .chain(std::iter::once(self.horizon))
+            .min()
+            .unwrap_or(start)
+    }
+
+    fn run_round(&mut self) -> Result<Round, CpuFault> {
+        let start = self.scheduler.now();
+        let slice = SLICE_CYCLES;
+        let mut round = Round::default();
+        let mut all_idle = true;
+        for (index, core) in self.cores.iter_mut().enumerate() {
+            if !core.running {
+                continue;
+            }
+            round.ran = true;
+            self.requester.store(
+                requester_value(index, core.cpu.is_secure()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let before = core.cpu.instructions();
+            let (used, steps) = match core.cpu.run_for(&mut self.bus, start, slice) {
+                Ok(done) => done,
+                Err(CpuFault::Shutdown { reason }) => {
+                    self.halted = Some(reason);
+                    return Ok(Round::default());
+                }
+                Err(fault) => {
+                    self.halted = Some(format!("cpu{index}: {fault}"));
+                    return Err(fault);
+                }
+            };
+            core.cpu.end_slice();
+            round.instructions += core.cpu.instructions() - before;
+            let _ = used;
+            if steps > 1 || !core.cpu.is_waiting() {
+                all_idle = false;
+            }
+        }
+        if !round.ran {
+            return Ok(round);
+        }
+        let mut advance = slice;
+        if all_idle {
+            advance = self.idle_until(start).saturating_sub(start).max(slice);
+        }
+        self.scheduler.advance_by(advance);
+        self.apply_pin_changes();
+        self.service_core_control();
+        self.bus.run_dma();
+        self.bus.tick_devices(self.scheduler.now());
+        self.drain_events();
+        Ok(round)
+    }
+
+    /// Runs about `count` cycles while the machine is powered, for frontends
+    /// that share the machine with a user interface. Stops early on a halt,
+    /// so a caller can come back for the next slice.
     pub fn run_slice(&mut self, count: u64) -> Result<(), CpuFault> {
-        if !self.input.power {
+        if !self.input.power || self.halted.is_some() {
             return Ok(());
         }
-        for _ in 0..count {
-            if self.step_once()?.is_none() {
+        let target = self.scheduler.now() + count;
+        self.horizon = target;
+        while self.scheduler.now() < target {
+            if !self.run_round()?.ran || self.halted.is_some() {
                 break;
             }
         }
+        self.horizon = Cycles::MAX;
         Ok(())
     }
 
-    /// Steps the CPU a fixed number of instructions, for bring-up tracing.
+    /// Runs until the cores together have executed `count` instructions,
+    /// for bring-up tracing.
     pub fn run_instructions(&mut self, count: u64) -> Result<(), CpuFault> {
         const SAMPLE: u64 = 1_000_000;
         let stop_console = std::env::var("NOVEM_STOP_CONSOLE").ok();
@@ -298,21 +1068,68 @@ impl Machine {
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
         let console = self.console.clone();
-        let mut samples: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        let mut samples: std::collections::BTreeMap<(usize, u64), u64> =
+            std::collections::BTreeMap::new();
         let mut page = u64::MAX;
         let mut spin_run = 0u64;
+        let mut index = 0u64;
+        let mut next_sample = 0u64;
+        let speed_every: u64 = std::env::var("NOVEM_SPEED")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut speed_mark = (std::time::Instant::now(), self.scheduler.now(), 0u64);
+        let state_every: u64 = std::env::var("NOVEM_STATE_TRACE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut next_state = 0u64;
 
-        for index in 0..count {
-            if self.step_once()?.is_none() {
+        while index < count {
+            let round = self.run_round()?;
+            if !round.ran || self.halted.is_some() {
                 break;
             }
-
-            if index % SAMPLE != 0 || (!want_samples && stop_console.is_none() && spin_limit == 0) {
+            index += round.instructions.max(1);
+            if index < next_sample {
                 continue;
             }
-            let pc = self.cpu.as_ref().map_or(0, |cpu| cpu.pc());
+            next_sample = index + SAMPLE;
+            if state_every != 0 && index >= next_state {
+                next_state = index + state_every;
+                let hashes: Vec<String> = self
+                    .cores
+                    .iter()
+                    .map(|core| format!("{:#x}/{:016x}", core.cpu.pc(), core.cpu.state_hash()))
+                    .collect();
+                novem_core::diag::trace(format_args!(
+                    "[state] {index} t={} {}",
+                    self.scheduler.now(),
+                    hashes.join(" ")
+                ));
+            }
+            if speed_every != 0 && index - speed_mark.2 >= speed_every {
+                let wall = speed_mark.0.elapsed().as_secs_f64();
+                let emulated =
+                    (self.scheduler.now() - speed_mark.1) as f64 / self.config.cpu_hz as f64;
+                novem_core::diag::trace(format_args!(
+                    "[speed] at {index}: {:.1} MIPS, {:.3}s emulated in {wall:.2}s = {:.2}x real time",
+                    (index - speed_mark.2) as f64 / wall / 1e6,
+                    emulated,
+                    emulated / wall
+                ));
+                speed_mark = (std::time::Instant::now(), self.scheduler.now(), index);
+            }
+            if !want_samples && stop_console.is_none() && spin_limit == 0 {
+                continue;
+            }
+            let pc = self.primary_pc().unwrap_or(0);
             if want_samples && index >= sample_from {
-                *samples.entry(pc & !0xF).or_default() += 1;
+                for (index, core) in self.cores.iter().enumerate() {
+                    if core.running {
+                        *samples.entry((index, core.cpu.pc() & !0xF)).or_default() += 1;
+                    }
+                }
             }
             if let Some(needle) = &stop_console
                 && let Ok(sink) = console.lock()
@@ -340,10 +1157,12 @@ impl Machine {
             }
         }
         if want_samples {
-            let mut ranked: Vec<(u64, u64)> = samples.into_iter().collect();
+            let mut ranked: Vec<((usize, u64), u64)> = samples.into_iter().collect();
             ranked.sort_by_key(|(_, hits)| std::cmp::Reverse(*hits));
-            for (page, hits) in ranked.into_iter().take(40) {
-                novem_core::diag::trace(format_args!("[novem] pc {page:#x}: {hits} sample(s)"));
+            for ((core, pc), hits) in ranked.into_iter().take(60) {
+                novem_core::diag::trace(format_args!(
+                    "[novem] core {core} pc {pc:#x}: {hits} sample(s)"
+                ));
             }
         }
         Ok(())
@@ -368,14 +1187,56 @@ impl Machine {
         bytes
     }
 
-    /// CPU state for fault reports.
+    /// CPU state for fault reports, every core in turn.
     pub fn cpu_state(&self) -> Option<String> {
-        self.cpu.as_ref().map(|cpu| cpu.describe())
+        if self.cores.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for (index, core) in self.cores.iter().enumerate() {
+            let state = if core.running { "running" } else { "stopped" };
+            out.push_str(&format!("[core {index}, {state}] {}", core.cpu.describe()));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        Some(out)
     }
 
-    /// Instructions executed so far.
+    /// Instructions executed so far, all cores together.
     pub fn instructions(&self) -> u64 {
-        self.cpu.as_ref().map_or(0, |cpu| cpu.instructions())
+        self.cores.iter().map(|core| core.cpu.instructions()).sum()
+    }
+
+    /// The program counter of the first running core, or of core 0.
+    fn primary_pc(&self) -> Option<u64> {
+        self.cores
+            .iter()
+            .find(|core| core.running)
+            .or(self.cores.first())
+            .map(|core| core.cpu.pc())
+    }
+
+    /// Every core's program counter and whether it runs.
+    pub fn core_pcs(&self) -> Vec<(bool, u64)> {
+        self.cores
+            .iter()
+            .map(|core| (core.running, core.cpu.pc()))
+            .collect()
+    }
+
+    /// Translates `vaddr` through core `index`'s MMU, for diagnostics.
+    pub fn debug_translate(&mut self, index: usize, vaddr: u64) -> Option<u64> {
+        let core = self.cores.get_mut(index)?;
+        core.cpu.debug_translate(&mut self.bus, vaddr)
+    }
+
+    /// Releases a stopped core from reset at `entry`.
+    pub fn start_core(&mut self, index: usize, entry: u64) {
+        if let Some(core) = self.cores.get_mut(index) {
+            core.cpu.start_at(&mut self.bus, entry, 3);
+            core.running = true;
+        }
     }
 
     pub fn bus(&self) -> &Bus {
@@ -386,13 +1247,24 @@ impl Machine {
         &mut self.bus
     }
 
+    /// Adds a core that runs from power-on.
     pub fn attach_cpu(&mut self, cpu: Box<dyn Cpu>) {
-        self.cpu = Some(cpu);
+        self.cores.push(Core {
+            cpu,
+            starts_running: true,
+            entry: None,
+            running: true,
+        });
         self.halted = None;
     }
 
     pub fn input(&self) -> &InputState {
         &self.input
+    }
+
+    /// True while no CPU core is attached.
+    pub fn cores_empty(&self) -> bool {
+        self.cores.is_empty()
     }
 
     pub fn lcd(&self) -> &Framebuffer {
@@ -404,30 +1276,104 @@ impl Machine {
         if !self.input.apply(event) {
             return;
         }
+        if let Ok(mut panel) = self.panel.lock() {
+            panel.apply(&self.input);
+        }
+        self.drive_button_pins();
+        if let InputEvent::Rotate {
+            dial: crate::controls::Dial::Control,
+            detents,
+        } = event
+        {
+            self.queue_control_dial(detents);
+        }
         if self.input.power && !was_on {
             self.halted = None;
+            // The controller stays powered and has the power-on pending
+            // for the application to read, as it does at the first boot.
+            if let Ok(mut panel) = self.panel.lock() {
+                panel.events |= 1;
+            }
             self.bus.reset_devices();
-            if let Some(cpu) = &mut self.cpu {
-                cpu.reset(&mut self.bus);
+            for core in &mut self.cores {
+                match core.entry {
+                    Some((pc, el)) => core.cpu.start_at(&mut self.bus, pc, el),
+                    None => core.cpu.reset(&mut self.bus),
+                }
+                core.running = core.starts_running;
             }
         }
     }
 
+    /// Drives the SoC pins of the shutter and the pin buttons from the
+    /// control state, once the camera boot has claimed them.
+    fn drive_button_pins(&mut self) {
+        let Ok(mut pins) = self.pins.lock() else {
+            return;
+        };
+        if pins.get(SHUTTER_HALF_PIN).is_none() {
+            return;
+        }
+        let shutter = self.input.shutter;
+        pins.set(SHUTTER_HALF_PIN, shutter == ShutterStage::Released);
+        pins.set(SHUTTER_FULL_PIN, shutter != ShutterStage::Full);
+        pins.set(VIDEO_REC_PIN, !self.input.is_pressed(Button::VideoRec));
+        pins.set(
+            EXPOSURE_COMP_PIN,
+            !self.input.is_pressed(Button::ExposureComp),
+        );
+    }
+
+    /// Queues one low pulse on the control dial's pin per detent, with the
+    /// direction pin set first.
+    fn queue_control_dial(&mut self, detents: i32) {
+        let ms = self.config.cpu_hz / 1000;
+        let mut at = self
+            .pin_changes
+            .back()
+            .map_or(self.scheduler.now(), |&(due, _, _)| due)
+            + ms;
+        let forward = detents > 0;
+        for _ in 0..detents.unsigned_abs() {
+            self.pin_changes
+                .push_back((at, CONTROL_DIAL_DIRECTION_PIN, !forward));
+            self.pin_changes
+                .push_back((at, CONTROL_DIAL_PULSE_PIN, false));
+            self.pin_changes
+                .push_back((at + 2 * ms, CONTROL_DIAL_PULSE_PIN, true));
+            at += 10 * ms;
+        }
+    }
+
+    fn apply_pin_changes(&mut self) {
+        let now = self.scheduler.now();
+        let Ok(mut pins) = self.pins.lock() else {
+            return;
+        };
+        while let Some(&(due, pin, high)) = self.pin_changes.front()
+            && due <= now
+        {
+            pins.set(pin, high);
+            self.pin_changes.pop_front();
+        }
+    }
+
     pub fn run_state(&self) -> RunState {
-        match (&self.halted, &self.cpu) {
-            (Some(reason), _) => RunState::Halted(reason.clone()),
-            (None, None) => RunState::NoFirmware,
-            (None, Some(_)) => RunState::Running,
+        match &self.halted {
+            Some(reason) => RunState::Halted(reason.clone()),
+            None if self.cores.is_empty() => RunState::NoFirmware,
+            None => RunState::Running,
         }
     }
 
     pub fn status(&self) -> Status {
         Status {
+            instructions: self.instructions(),
             powered: self.input.power,
             run_state: self.run_state(),
             frames: self.frames,
             cycles: self.scheduler.now(),
-            pc: self.cpu.as_ref().map(|c| c.pc()),
+            pc: self.primary_pc(),
             regions: self.bus.regions(),
             unmapped_accesses: self.bus.unmapped_count(),
         }
@@ -439,10 +1385,14 @@ impl Machine {
         let result = self.run_cpu_until(target);
         self.scheduler.advance_to(target);
         self.drain_events();
-        if self.cpu.is_none() {
+        if self.cores.is_empty() {
             self.render_test_screen();
+        } else {
+            self.scan_out();
         }
-        if let Err(fault) = &result {
+        if let Err(fault) = &result
+            && self.halted.is_none()
+        {
             self.halted = Some(fault.to_string());
         }
         result
@@ -452,11 +1402,13 @@ impl Machine {
         if !self.input.power || self.halted.is_some() {
             return Ok(());
         }
+        self.horizon = target;
         while self.scheduler.now() < target {
-            if self.step_once()?.is_none() {
+            if !self.run_round()?.ran || self.halted.is_some() {
                 break;
             }
         }
+        self.horizon = Cycles::MAX;
         Ok(())
     }
 
@@ -477,6 +1429,56 @@ impl Machine {
                 *frames += 1;
                 scheduler.schedule_in(config.cpu_hz / FRAME_RATE, Event::VBlank);
             }
+        }
+    }
+
+    /// Copies what DISP1 shows to the LCD: its graphics channels, composed
+    /// in order over black. Both channels hold 32-bit pixels with bytes R,
+    /// G, B, A, the GPU's A8B8G8R8 window format.
+    pub fn scan_out(&mut self) {
+        let (w, h) = (self.lcd.width(), self.lcd.height());
+        if !self.input.power {
+            self.lcd.fill([0, 0, 0, 255]);
+            return;
+        }
+        let mut frame = vec![[0u8, 0, 0, 255]; w * h];
+        let mut row = Vec::new();
+        for channel in LCD_GRAPHICS_CHANNELS {
+            let reg = |bus: &mut Bus, offset: u64| {
+                bus.read_u32(DISPLAY_BASE + channel + offset).unwrap_or(0)
+            };
+            if reg(&mut self.bus, GRAPHICS_TRIGGER) & 3 != 3 {
+                continue;
+            }
+            let address = u64::from(reg(&mut self.bus, GRAPHICS_ADDRESS));
+            let stride = reg(&mut self.bus, GRAPHICS_STRIDE) as usize;
+            let size = reg(&mut self.bus, GRAPHICS_SIZE);
+            let cw = ((size & 0xFFFF) as usize).min(w);
+            let ch = ((size >> 16) as usize).min(h);
+            if address == 0 || stride < cw * 4 {
+                continue;
+            }
+            row.resize(cw * 4, 0);
+            for y in 0..ch {
+                let at = DRAM_BASE + address + (y * stride) as u64;
+                if self.bus.read_block(at, &mut row).is_err() {
+                    break;
+                }
+                for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                    let a = u16::from(px[3]);
+                    let out = &mut frame[y * w + x];
+                    for k in 0..3 {
+                        let blended = u16::from(px[k]) * a + u16::from(out[k]) * (255 - a);
+                        out[k] = (blended / 255) as u8;
+                    }
+                }
+            }
+        }
+        for (i, px) in frame.into_iter().enumerate() {
+            self.lcd.set(i % w, i / w, px);
+        }
+        if self.input.monitor.is_upside_down() {
+            self.lcd.rotate_180();
         }
     }
 
@@ -576,6 +1578,28 @@ mod tests {
         assert_eq!(m.lcd().get(10, 10), Some([191, 191, 191, 255]));
         assert_eq!(m.run_state(), RunState::NoFirmware);
         assert_eq!(m.status().frames, 2);
+    }
+
+    #[test]
+    fn shutter_and_pin_buttons_pull_their_pins_low() {
+        let mut machine = Machine::default();
+        let pins = machine.pin_inputs();
+        for &(pin, high) in CAMERA_PIN_LEVELS {
+            pins.lock().unwrap().set(pin, high);
+        }
+        let level = |pin| pins.lock().unwrap().get(pin);
+        machine.send(InputEvent::Shutter(ShutterStage::Half));
+        assert_eq!(level(SHUTTER_HALF_PIN), Some(false));
+        assert_eq!(level(SHUTTER_FULL_PIN), Some(true));
+        machine.send(InputEvent::Shutter(ShutterStage::Full));
+        assert_eq!(level(SHUTTER_FULL_PIN), Some(false));
+        machine.send(InputEvent::Press(Button::VideoRec));
+        assert_eq!(level(VIDEO_REC_PIN), Some(false));
+        machine.send(InputEvent::Shutter(ShutterStage::Released));
+        machine.send(InputEvent::Release(Button::VideoRec));
+        assert_eq!(level(SHUTTER_HALF_PIN), Some(true));
+        assert_eq!(level(VIDEO_REC_PIN), Some(true));
+        assert_eq!(level(EXPOSURE_COMP_PIN), Some(true));
     }
 
     #[test]

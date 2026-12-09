@@ -30,6 +30,32 @@ pub const LOADER2_LOAD: u64 = 0x0004_0018_0000;
 /// has to fit by shortening `earlycon` or dropping a disk.
 pub const BRINGUP_CMDLINE: &str = "rdinit=/sbin/finit root=/dev/mtdblock0 slram=slram0,0x4012A0000,+0x00400000,slram1,0x4016A0000,+0x02060000 console=ttyUSI0 earlycon=mlb_usio,0xe700010";
 
+/// The header the boot ROM reads at the start of flash: a version word
+/// (1), the load address, the entry point, the code size and the code's
+/// offset in the image. Loader1's says 0x1F800 bytes from 0x800, loaded and
+/// entered at 0x08200000.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Loader1Header {
+    pub load: u64,
+    pub entry: u64,
+    pub size: usize,
+    pub offset: usize,
+}
+
+impl Loader1Header {
+    pub fn parse(flash: &[u8]) -> Result<Self, BootError> {
+        if flash.len() < 0x14 || read_u32(flash, 0) != 1 {
+            return Err(BootError::Loader1("no loader1 header at flash address 0"));
+        }
+        Ok(Self {
+            load: u64::from(read_u32(flash, 4)),
+            entry: u64::from(read_u32(flash, 8)),
+            size: read_u32(flash, 12) as usize,
+            offset: read_u32(flash, 16) as usize,
+        })
+    }
+}
+
 const ENTRY_LEN: usize = 32;
 const MAX_ENTRIES: usize = 64;
 
@@ -83,6 +109,10 @@ pub enum BootError {
     DoesNotFit { index: usize, load: u64 },
     #[error("no boot entry loads U-Boot at {LOADER2_LOAD:#x}")]
     NoLoader2,
+    #[error("{0}")]
+    Loader1(&'static str),
+    #[error("a boot device can't be set up: {0}")]
+    Device(String),
 }
 
 fn read_u64(data: &[u8], offset: usize) -> u64 {
@@ -231,6 +261,23 @@ pub fn load_boot_images(bus: &mut Bus, program: &[u8]) -> Result<Vec<LoadedImage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loader1_header_gives_where_it_runs() {
+        let mut flash = vec![0u8; 0x20];
+        for (index, word) in [1u32, 0x0820_0000, 0x0820_0000, 0x1_F800, 0x800]
+            .iter()
+            .enumerate()
+        {
+            flash[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let header = Loader1Header::parse(&flash).unwrap();
+        assert_eq!(header.load, 0x0820_0000);
+        assert_eq!(header.size, 0x1_F800);
+        assert_eq!(header.offset, 0x800);
+        flash[0] = 2;
+        assert!(Loader1Header::parse(&flash).is_err());
+    }
     use novem_core::{Memory, UnmappedPolicy};
 
     fn synthetic_table(entries: &[(u64, u64, u32, u32)]) -> Vec<u8> {

@@ -9,7 +9,7 @@
 
 use novem_core::bus::AccessSize;
 use novem_core::device::Device;
-use novem_core::irq::{IccReg, IrqController};
+use novem_core::irq::{IccReg, IrqController, SharedIrqLines};
 
 pub const GIC_INTIDS: usize = 512;
 const FRAME_LEN: u64 = 0x2_0000;
@@ -26,6 +26,11 @@ struct Interrupt {
     active: bool,
     enabled: bool,
     group1: bool,
+    /// GICD_IGRPMODR / GICR_IGRPMODR0. With the group bit clear it makes
+    /// the interrupt Secure Group 1, which the secure application cores
+    /// take as IRQs through ICC_IAR1, the same way the non-secure core
+    /// takes its Non-secure Group 1 interrupts.
+    group_modifier: bool,
     priority: u8,
     level: bool,
     edge: bool,
@@ -86,6 +91,28 @@ pub struct Gic {
     priority_bits: u32,
     dist_len: u64,
     redist_base: u64,
+    /// Lines peripherals drive, merged into the SPI state on demand.
+    lines: Option<SharedIrqLines>,
+    trace_icc: bool,
+    trace_ppi: bool,
+    /// Per CPU: the IRQ and FIQ answers, valid while nothing has changed.
+    pending_cache: Vec<Option<(bool, bool)>>,
+    /// Who is accessing the registers, set by the machine per slice.
+    requester: Option<Requester>,
+    /// How often each interrupt was acknowledged, for `describe`.
+    taken: Vec<u64>,
+    /// True while a non-secure access is in progress: secure interrupts'
+    /// distributor bits then read as zero and ignore writes (GICv3 with
+    /// GICD_CTLR.DS clear).
+    non_secure: bool,
+}
+
+/// The core driving the bus and whether it runs in the secure state.
+pub type Requester = std::sync::Arc<std::sync::atomic::AtomicU8>;
+
+/// Encodes a requester value: core index in the low bits, bit 7 for secure.
+pub fn requester_value(core: usize, secure: bool) -> u8 {
+    (core as u8 & 0x7F) | if secure { 0x80 } else { 0 }
 }
 
 impl Gic {
@@ -107,7 +134,81 @@ impl Gic {
             priority_bits: 8,
             dist_len: DIST_LEN,
             redist_base: REDIST_BASE,
+            lines: None,
+            pending_cache: vec![None; affinities.len()],
+            requester: None,
+            non_secure: false,
+            taken: vec![0; GIC_INTIDS],
+            trace_icc: std::env::var_os("NOVEM_TRACE_ICC").is_some(),
+            trace_ppi: std::env::var_os("NOVEM_TRACE_PPI").is_some(),
         }
+    }
+
+    /// Connects the handle the machine uses to say who is accessing the
+    /// registers.
+    pub fn with_requester(mut self, requester: Requester) -> Self {
+        self.requester = Some(requester);
+        self
+    }
+
+    fn update_security(&mut self) {
+        self.non_secure = self
+            .requester
+            .as_ref()
+            .is_some_and(|r| r.load(std::sync::atomic::Ordering::Relaxed) & 0x80 == 0);
+    }
+
+    /// Whether the current access may see an interrupt's distributor bits.
+    fn accessible(&self, interrupt: &Interrupt) -> bool {
+        !self.non_secure || interrupt.group1
+    }
+
+    /// Connects the lines peripherals drive.
+    pub fn with_lines(mut self, lines: SharedIrqLines) -> Self {
+        self.lines = Some(lines);
+        self
+    }
+
+    /// Merges line changes from peripherals into the SPIs. A rising level or
+    /// an edge makes an interrupt pending; a falling level clears a
+    /// level-sensitive one.
+    fn sync_lines(&mut self) {
+        let Some(lines) = &self.lines else {
+            return;
+        };
+        let dirty = lines.take_dirty();
+        if dirty == 0 {
+            return;
+        }
+        for word in 0..64usize {
+            if dirty & (1 << word) == 0 {
+                continue;
+            }
+            let levels = lines.levels_word(word);
+            let edges = lines.take_edges_word(word);
+            for bit in 0..64usize {
+                let intid = word * 64 + bit;
+                if intid < 32 {
+                    continue;
+                }
+                let Some(interrupt) = self.spi.get_mut(intid - 32) else {
+                    continue;
+                };
+                let level = levels & (1 << bit) != 0;
+                if edges & (1 << bit) != 0 {
+                    interrupt.pending = true;
+                }
+                if level != interrupt.level {
+                    interrupt.level = level;
+                    if level {
+                        interrupt.pending = true;
+                    } else if !interrupt.edge {
+                        interrupt.pending = false;
+                    }
+                }
+            }
+        }
+        self.refresh();
     }
 
     /// A block that only answers redistributor frames, for the address the
@@ -128,7 +229,32 @@ impl Gic {
         REDIST_BASE + FRAME_LEN * 4
     }
 
+    fn invalidate(&mut self) {
+        self.pending_cache.fill(None);
+    }
+
+    /// The IRQ and FIQ state for a CPU, computed once per change.
+    fn pending_for(&mut self, cpu: usize) -> (bool, bool) {
+        self.sync_lines();
+        if let Some(Some(cached)) = self.pending_cache.get(cpu) {
+            return *cached;
+        }
+        let answer = if self.any_pending {
+            (
+                self.highest_pending(cpu, true).is_some(),
+                self.highest_pending(cpu, false).is_some(),
+            )
+        } else {
+            (false, false)
+        };
+        if let Some(entry) = self.pending_cache.get_mut(cpu) {
+            *entry = Some(answer);
+        }
+        answer
+    }
+
     fn refresh(&mut self) {
+        self.invalidate();
         let mut any = false;
         'outer: for cpu in &self.cpus {
             for interrupt in &cpu.private {
@@ -176,7 +302,7 @@ impl Gic {
             if interrupt.pending
                 && interrupt.enabled
                 && !interrupt.active
-                && interrupt.group1 == group1
+                && (interrupt.group1 || interrupt.group_modifier) == group1
                 && interrupt.priority < state.pmr
                 && interrupt.priority < running
                 && best.is_none_or(|(_, p)| interrupt.priority < p)
@@ -188,6 +314,10 @@ impl Gic {
             consider(index as u32, interrupt);
         }
         for (index, interrupt) in self.spi.iter().enumerate() {
+            // Most lines are idle; rule them out before the routing lookup.
+            if !interrupt.pending {
+                continue;
+            }
             let intid = 32 + index as u32;
             if affinity_of(self.irouter[intid as usize]) != state.affinity {
                 continue;
@@ -204,6 +334,9 @@ impl Gic {
         if let Some(interrupt) = self.interrupt_mut(cpu, intid) {
             interrupt.pending = false;
             interrupt.active = true;
+        }
+        if let Some(count) = self.taken.get_mut(intid as usize) {
+            *count += 1;
         }
         let state = &mut self.cpus[cpu];
         state.stack.push((intid, priority));
@@ -237,19 +370,25 @@ impl Gic {
         self.refresh();
     }
 
+    /// ICC_SGI0R/SGI1R: the target list holds Aff0 bits for the cluster
+    /// named by Aff1-Aff3, and IRM sends to every core but the writer.
     fn write_sgi(&mut self, cpu: usize, value: u64, group1: bool) {
-        let intid = ((value >> 24) & 0xF) as u32;
-        let targets = (value >> 16) & 0xFFFF;
-        let Some(state) = self.cpus.get(cpu) else {
-            return;
-        };
-        let self_target = 1u64 << (state.affinity & 0xF);
-        if targets & self_target == 0 {
-            return;
-        }
-        if let Some(interrupt) = self.interrupt_mut(cpu, intid) {
-            interrupt.group1 = group1;
-            interrupt.pending = true;
+        let intid = ((value >> 24) & 0xF) as usize;
+        let targets = value & 0xFFFF;
+        let cluster = (((value >> 48) & 0xFF) << 24)
+            | (((value >> 32) & 0xFF) << 16)
+            | (((value >> 16) & 0xFF) << 8);
+        let all_but_self = value & (1 << 40) != 0;
+        let _ = group1;
+        for (index, state) in self.cpus.iter_mut().enumerate() {
+            let hit = if all_but_self {
+                index != cpu
+            } else {
+                state.affinity & !0xFF == cluster && targets & (1 << (state.affinity & 0xF)) != 0
+            };
+            if hit {
+                state.private[intid].pending = true;
+            }
         }
         self.refresh();
     }
@@ -278,11 +417,12 @@ impl Gic {
             0x0004 => u64::from(self.dist_typer),
             0x0008 => IIDR,
             0x0080..=0x00FC => self.read_bits(offset, 0x80, |i| i.group1),
+            0x0D00..=0x0D7C => self.read_bits(offset, 0xD00, |i| i.group_modifier),
             0x0100..=0x01FC => self.read_bits(offset, 0x100, |i| i.enabled),
             0x0200..=0x02FC => self.read_bits(offset, 0x200, |i| i.pending),
             0x0300..=0x03FC => self.read_bits(offset, 0x300, |i| i.active),
-            0x0400..=0x05FF => {
-                let base = offset as usize;
+            0x0400..=0x07FF => {
+                let base = (offset - 0x400) as usize;
                 let mut value = 0u64;
                 for i in 0..4 {
                     value |= u64::from(self.priority((base + i) as u32)) << (8 * i);
@@ -331,6 +471,7 @@ impl Gic {
         for bit in 0..32u32 {
             let intid = (index as u32) * 32 + bit;
             if let Some(interrupt) = self.interrupt(intid)
+                && self.accessible(interrupt)
                 && get(interrupt)
             {
                 value |= 1 << bit;
@@ -342,11 +483,22 @@ impl Gic {
     fn write_dist(&mut self, offset: u64, value: u64) {
         match offset {
             0x0000 => {
-                self.dist_ctlr = (value as u32) & 0x0000_0077;
+                // The non-secure view only holds the non-secure enables,
+                // which this model doesn't act on.
+                if !self.non_secure {
+                    self.dist_ctlr = (value as u32) & 0x0000_0077;
+                }
                 self.refresh();
             }
             0x0080..=0x00FC => self.write_bits(offset, 0x80, value, |i, bit| i.group1 = bit),
-            0x0100..=0x017C => self.write_bits(offset, 0x100, value, |i, bit| i.enabled = bit),
+            0x0D00..=0x0D7C => {
+                self.write_bits(offset, 0xD00, value, |i, bit| i.group_modifier = bit)
+            }
+            0x0100..=0x017C => self.write_bits(offset, 0x100, value, |i, bit| {
+                if bit {
+                    i.enabled = true
+                }
+            }),
             0x0180..=0x01FC => self.write_bits(offset, 0x180, value, |i, bit| {
                 if bit {
                     i.enabled = false
@@ -357,8 +509,10 @@ impl Gic {
                     i.pending = true
                 }
             }),
+            // A level-sensitive interrupt stays pending while its line is
+            // asserted.
             0x0280..=0x02FC => self.write_bits(offset, 0x280, value, |i, bit| {
-                if bit {
+                if bit && (i.edge || !i.level) {
                     i.pending = false
                 }
             }),
@@ -372,12 +526,14 @@ impl Gic {
                     i.active = false
                 }
             }),
-            0x0400..=0x05FF => {
+            0x0400..=0x07FF => {
                 for i in 0..4u64 {
-                    let intid = (offset + i) as u32;
+                    let intid = (offset - 0x400 + i) as u32;
                     let byte = ((value >> (8 * i)) & 0xFF) as u8;
+                    let non_secure = self.non_secure;
                     if intid >= 32
                         && let Some(interrupt) = self.interrupt_mut(0, intid)
+                        && (!non_secure || interrupt.group1)
                     {
                         interrupt.priority = byte;
                     }
@@ -388,8 +544,10 @@ impl Gic {
                 for i in 0..16u32 {
                     let intid = (base as u32) + i;
                     let bits = (value >> (2 * i)) & 3;
+                    let non_secure = self.non_secure;
                     if intid >= 32
                         && let Some(interrupt) = self.interrupt_mut(0, intid)
+                        && (!non_secure || interrupt.group1)
                     {
                         interrupt.edge = bits & 2 != 0;
                     }
@@ -397,6 +555,13 @@ impl Gic {
             }
             0x6000..=0x7FFC => {
                 let intid = ((offset - 0x6000) / 8) as usize;
+                if self.non_secure
+                    && self
+                        .interrupt(intid as u32)
+                        .is_some_and(|interrupt| !interrupt.group1)
+                {
+                    return;
+                }
                 if let Some(entry) = self.irouter.get_mut(intid) {
                     if (offset - 0x6000) & 4 != 0 {
                         *entry = (*entry & 0xFFFF_FFFF) | (value << 32);
@@ -424,7 +589,10 @@ impl Gic {
                 continue;
             }
             let set = (value >> bit) & 1 == 1;
-            if let Some(interrupt) = self.interrupt_mut(0, intid) {
+            let non_secure = self.non_secure;
+            if let Some(interrupt) = self.interrupt_mut(0, intid)
+                && (!non_secure || interrupt.group1)
+            {
                 apply(interrupt, set);
             }
         }
@@ -455,6 +623,7 @@ impl Gic {
             }
             0xFFE8 => PIDR2_GICV3,
             0x1_0080 => private_bits(cpu, |i| i.group1),
+            0x1_0D00 => private_bits(cpu, |i| i.group_modifier),
             0x1_0100 | 0x1_0180 => private_bits(cpu, |i| i.enabled),
             0x1_0200 | 0x1_0280 => private_bits(cpu, |i| i.pending),
             0x1_0300 | 0x1_0380 => private_bits(cpu, |i| i.active),
@@ -486,6 +655,11 @@ impl Gic {
                     interrupt.group1 = (value >> bit) & 1 == 1;
                 }
             }
+            0x1_0D00 => {
+                for (bit, interrupt) in cpu.private.iter_mut().enumerate() {
+                    interrupt.group_modifier = (value >> bit) & 1 == 1;
+                }
+            }
             0x1_0100 => {
                 for (bit, interrupt) in cpu.private.iter_mut().enumerate() {
                     if (value >> bit) & 1 == 1 {
@@ -509,7 +683,7 @@ impl Gic {
             }
             0x1_0280 => {
                 for (bit, interrupt) in cpu.private.iter_mut().enumerate() {
-                    if (value >> bit) & 1 == 1 {
+                    if (value >> bit) & 1 == 1 && (interrupt.edge || !interrupt.level) {
                         interrupt.pending = false;
                     }
                 }
@@ -583,6 +757,8 @@ impl Device for Gic {
     }
 
     fn read(&mut self, offset: u64, size: AccessSize) -> u64 {
+        self.sync_lines();
+        self.update_security();
         let word = offset & !3;
         let shift = 8 * (offset & 3);
         let low = u64::from(self.read_word(word));
@@ -596,6 +772,8 @@ impl Device for Gic {
     }
 
     fn write(&mut self, offset: u64, size: AccessSize, value: u64) {
+        self.invalidate();
+        self.update_security();
         let word = offset & !3;
         match size {
             AccessSize::Double => {
@@ -623,10 +801,55 @@ impl Device for Gic {
         }
         self.dist_ctlr = 0;
         self.any_pending = false;
+        self.invalidate();
     }
 
     fn as_irq_controller(&mut self) -> Option<&mut dyn IrqController> {
         Some(self)
+    }
+
+    fn describe(&self) -> Option<String> {
+        if self.dist_len == 0 {
+            return None;
+        }
+        let mut out = format!("dist_ctlr={:#x}\n", self.dist_ctlr);
+        for (index, cpu) in self.cpus.iter().enumerate() {
+            out.push_str(&format!(
+                "cpu{index} pmr={:#x} grpen0={} grpen1={} running={:#x}",
+                cpu.pmr,
+                cpu.igrpen0,
+                cpu.igrpen1,
+                cpu.running_priority()
+            ));
+            for (intid, interrupt) in cpu.private.iter().enumerate() {
+                if interrupt.enabled || interrupt.pending {
+                    out.push_str(&format!(
+                        " [{intid}{}{} p{:#x}]",
+                        if interrupt.pending { " pend" } else { "" },
+                        if interrupt.active { " act" } else { "" },
+                        interrupt.priority
+                    ));
+                }
+            }
+            out.push('\n');
+        }
+        for (index, interrupt) in self.spi.iter().enumerate() {
+            if interrupt.enabled || interrupt.pending {
+                let intid = index + 32;
+                out.push_str(&format!(
+                    "spi {intid}{}{}{} p{:#x} g{}{} route={:#x} taken={}\n",
+                    if interrupt.enabled { " en" } else { "" },
+                    if interrupt.pending { " pend" } else { "" },
+                    if interrupt.active { " act" } else { "" },
+                    interrupt.priority,
+                    u8::from(interrupt.group1),
+                    if interrupt.group_modifier { "s" } else { "" },
+                    self.irouter[intid],
+                    self.taken[intid]
+                ));
+            }
+        }
+        Some(out)
     }
 }
 
@@ -636,11 +859,15 @@ impl IrqController for Gic {
     }
 
     fn irq_pending(&mut self, cpu: usize) -> bool {
-        self.any_pending && self.highest_pending(cpu, true).is_some()
+        self.pending_for(cpu).0
+    }
+
+    fn lines_changed(&self) -> bool {
+        self.lines.as_ref().is_some_and(|lines| lines.is_dirty())
     }
 
     fn fiq_pending(&mut self, cpu: usize) -> bool {
-        self.any_pending && self.highest_pending(cpu, false).is_some()
+        self.pending_for(cpu).1
     }
 
     fn set_ppi_level(&mut self, cpu: usize, intid: u32, level: bool) {
@@ -651,7 +878,7 @@ impl IrqController for Gic {
             return;
         };
         let interrupt = &mut state.private[intid as usize];
-        if std::env::var_os("NOVEM_TRACE_PPI").is_some() {
+        if self.trace_ppi {
             novem_core::diag::trace(format_args!(
                 "ppi {intid} level={level} pending={}",
                 interrupt.pending
@@ -669,10 +896,14 @@ impl IrqController for Gic {
     }
 
     fn sysreg_read(&mut self, cpu: usize, reg: IccReg) -> u64 {
+        self.sync_lines();
+        if matches!(reg, IccReg::Iar0 | IccReg::Iar1) {
+            self.invalidate();
+        }
+        let trace = self.trace_icc;
         let Some(state) = self.cpus.get(cpu) else {
             return SPURIOUS;
         };
-        let trace = std::env::var_os("NOVEM_TRACE_ICC").is_some();
         match reg {
             IccReg::Pmr => u64::from(state.pmr),
             IccReg::Bpr0 => u64::from(state.bpr0),
@@ -693,14 +924,14 @@ impl IrqController for Gic {
             IccReg::Iar0 => {
                 let value = self.acknowledge(cpu, false);
                 if trace {
-                    novem_core::diag::trace(format_args!("icc iar0 -> {value:#x}"));
+                    novem_core::diag::trace(format_args!("cpu{cpu} icc iar0 -> {value:#x}"));
                 }
                 value
             }
             IccReg::Iar1 => {
                 let value = self.acknowledge(cpu, true);
                 if trace {
-                    novem_core::diag::trace(format_args!("icc iar1 -> {value:#x}"));
+                    novem_core::diag::trace(format_args!("cpu{cpu} icc iar1 -> {value:#x}"));
                 }
                 value
             }
@@ -714,7 +945,10 @@ impl IrqController for Gic {
     }
 
     fn sysreg_write(&mut self, cpu: usize, reg: IccReg, value: u64) {
-        let trace = std::env::var_os("NOVEM_TRACE_ICC").is_some();
+        // An end of interrupt must see the line as it is now.
+        self.sync_lines();
+        self.invalidate();
+        let trace = self.trace_icc;
         let Some(state) = self.cpus.get_mut(cpu) else {
             return;
         };
@@ -735,13 +969,13 @@ impl IrqController for Gic {
             IccReg::Ap1r(i) => state.ap1r[(i & 3) as usize] = value as u32,
             IccReg::Eoir0 => {
                 if trace {
-                    novem_core::diag::trace(format_args!("icc eoir0 <- {value:#x}"));
+                    novem_core::diag::trace(format_args!("cpu{cpu} icc eoir0 <- {value:#x}"));
                 }
                 self.eoi(cpu, (value & 0xFFFFFF) as u32, false)
             }
             IccReg::Eoir1 => {
                 if trace {
-                    novem_core::diag::trace(format_args!("icc eoir1 <- {value:#x}"));
+                    novem_core::diag::trace(format_args!("cpu{cpu} icc eoir1 <- {value:#x}"));
                 }
                 self.eoi(cpu, (value & 0xFFFFFF) as u32, true)
             }
@@ -856,6 +1090,35 @@ mod tests {
         g.write(0x0200 + 4 * (64 / 32), AccessSize::Word, 1 << (64 % 32));
         assert!(g.irq_pending(3));
         assert_eq!(g.sysreg_read(3, IccReg::Iar1), 64);
+    }
+
+    #[test]
+    fn spi_priorities_land_on_their_interrupt() {
+        let mut g = gic();
+        g.write(0x0400 + 351, AccessSize::Byte, 0xA0);
+        g.write(0x0400 + 64, AccessSize::Word, 0x1020_3040);
+        assert_eq!(g.priority(351), 0xA0);
+        assert_eq!(g.priority(64), 0x40);
+        assert_eq!(g.priority(67), 0x10);
+        assert_eq!(g.read(0x0400 + 348, AccessSize::Word), 0xA000_0000);
+    }
+
+    #[test]
+    fn clearing_a_level_interrupt_keeps_it_pending_while_asserted() {
+        let lines = novem_core::irq::IrqLines::new();
+        let mut g = gic().with_lines(lines.clone());
+        g.write(0x0080 + 4 * (351 / 32), AccessSize::Word, 1 << (351 % 32));
+        g.write(0x6000 + 8 * 351, AccessSize::Double, 3);
+        g.sysreg_write(3, IccReg::Pmr, 0xF0);
+        g.sysreg_write(3, IccReg::Igrpen1, 1);
+        lines.set(351, true);
+        // Clear pending, then enable: the firmware's usual order.
+        g.write(0x0280 + 4 * (351 / 32), AccessSize::Word, 1 << (351 % 32));
+        g.write(0x0100 + 4 * (351 / 32), AccessSize::Word, 1 << (351 % 32));
+        assert_eq!(g.sysreg_read(3, IccReg::Iar1), 351);
+        g.sysreg_write(3, IccReg::Eoir1, 351);
+        lines.set(351, false);
+        assert!(!g.irq_pending(3));
     }
 
     #[test]
