@@ -28,3 +28,49 @@ pub fn env_address(name: &str) -> Option<u64> {
 pub fn enabled(name: &str) -> bool {
     std::env::var_os(name).is_some()
 }
+
+/// A supervisor call that has not returned yet.
+#[derive(Debug, Clone)]
+pub struct PendingCall {
+    pub core: u64,
+    pub function: u64,
+    pub args: [u64; 5],
+    pub lr: u64,
+    pub return_pc: u64,
+    pub sp: u64,
+    pub at: u64,
+    /// Code addresses found on the caller's stack.
+    pub stack: String,
+}
+
+type PendingMap = std::collections::HashMap<(u64, u64), PendingCall>;
+
+fn pending_calls() -> &'static std::sync::Mutex<PendingMap> {
+    static CALLS: std::sync::OnceLock<std::sync::Mutex<PendingMap>> = std::sync::OnceLock::new();
+    CALLS.get_or_init(|| std::sync::Mutex::new(PendingMap::new()))
+}
+
+/// Notes a supervisor call, for `NOVEM_TRACE_WAITS`.
+pub fn call_entered(call: PendingCall) {
+    if let Ok(mut calls) = pending_calls().lock() {
+        calls.insert((call.return_pc, call.sp), call);
+    }
+}
+
+/// Notes a return to `pc` with stack `sp`, which completes a call made
+/// from there.
+pub fn call_returned(pc: u64, sp: u64) {
+    if let Ok(mut calls) = pending_calls().lock() {
+        calls.remove(&(pc, sp));
+    }
+}
+
+/// The calls still waiting, oldest first.
+pub fn calls_pending() -> Vec<PendingCall> {
+    let mut calls: Vec<PendingCall> = pending_calls()
+        .lock()
+        .map(|calls| calls.values().cloned().collect())
+        .unwrap_or_default();
+    calls.sort_by_key(|call| call.at);
+    calls
+}

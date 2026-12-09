@@ -10,6 +10,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+region.workspace = true
+wasmtime-internal-jit-icache-coherence.workspace = true
 thiserror.workspace = true
 
 [lints]

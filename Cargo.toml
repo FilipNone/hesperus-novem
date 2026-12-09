@@ -19,6 +19,13 @@ novem-s9 = { path = "crates/novem-s9" }
 
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-jit = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-native = "0.138.1"
+region = "3.0.2"
+wasmtime-internal-jit-icache-coherence = "51.0.1"
 crc32fast = "1.5.6"
 eframe = "0.38.0"
 hex = "0.4.3"
@@ -33,7 +40,8 @@ thiserror = "2.0.21"
 zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Only novem-core opts out, module by module, for direct RAM access.
+unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
 

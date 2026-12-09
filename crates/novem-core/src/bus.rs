@@ -3,9 +3,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::device::Device;
+use crate::device::{Device, DmaMemory};
 use crate::irq::IrqController;
 use crate::memory::Memory;
+use crate::sched::Cycles;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AccessSize {
@@ -46,6 +47,10 @@ pub enum UnmappedPolicy {
     /// Unmapped reads return 0, writes are dropped, and both are recorded.
     /// This is the bring-up mode for an undocumented SoC.
     Log,
+    /// Like `Log`, but unmapped addresses keep what was written to them, the
+    /// way `StubDevice` does, so write-then-poll-for-the-same-value loops in
+    /// blocks nobody has modelled yet complete.
+    Latch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +60,11 @@ pub struct UnmappedRecord {
     pub size: AccessSize,
     pub count: u64,
     pub last_value: Option<u64>,
+    /// Machine time of the first and the last access.
+    pub first_at: Cycles,
+    pub last_at: Cycles,
+    /// Program counter of the last access.
+    pub last_pc: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +109,20 @@ pub enum BusError {
     BadRegion { name: String },
 }
 
+struct BusDma<'a> {
+    bus: &'a mut Bus,
+}
+
+impl DmaMemory for BusDma<'_> {
+    fn read(&mut self, addr: u64, buf: &mut [u8]) -> bool {
+        self.bus.read_block(addr, buf).is_ok()
+    }
+
+    fn write(&mut self, addr: u64, data: &[u8]) -> bool {
+        self.bus.load(addr, data).is_ok()
+    }
+}
+
 #[derive(Debug)]
 enum Target {
     Memory(Memory),
@@ -121,7 +145,62 @@ pub struct Bus {
     policy: UnmappedPolicy,
     unmapped: BTreeMap<(u64, AccessKind), UnmappedRecord>,
     irq_controller_index: Option<usize>,
+    /// Machine time of the access in progress.
+    now: Cycles,
+    /// Bytes written to unmapped addresses, under the `Latch` policy.
+    latched: std::collections::HashMap<u64, u8>,
+    /// Program counter of the instruction making the access, for
+    /// diagnostics.
+    pc: u64,
+    /// Device reads by address: count and the last program counter.
+    device_reads: AddrMap<(u64, u64)>,
+    /// The mapping that answered the last lookup, tried first.
+    last_hit: std::cell::Cell<usize>,
+    /// The last memory mapping hit, tried second, so device accesses don't
+    /// push RAM out of the fast path.
+    last_memory: std::cell::Cell<usize>,
+    /// Changes whenever a mapping comes or goes, or a page starts holding
+    /// translated code, so cores know when host page pointers from
+    /// [`Bus::host_page`] went stale. Unique across all buses.
+    generation: u64,
+    /// Changes only when a mapping comes or goes. Unique across all buses.
+    map_generation: u64,
+    /// Physical pages (address >> 12) that cores translated code from.
+    /// Writing one drops it from the set and bumps `code_epoch`.
+    code_pages: std::collections::HashSet<u64, std::hash::BuildHasherDefault<AddrHasher>>,
+    code_epoch: u64,
+    /// How often each page lost its code to a write.
+    code_writes: AddrMap<u32>,
+    /// Indices of the devices that tick or move data themselves.
+    active: Vec<usize>,
+    /// Set by an access to the interrupt controller's registers.
+    irq_touched: bool,
 }
+
+fn next_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A cheap hasher for the per-address device read counters.
+#[derive(Default)]
+struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01B3);
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type AddrMap<V> = std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<AddrHasher>>;
 
 fn watch_range() -> Option<(u64, u64)> {
     static WATCH: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
@@ -137,6 +216,14 @@ fn watch_range() -> Option<(u64, u64)> {
     })
 }
 
+fn watch_value() -> Option<u64> {
+    static WATCH: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *WATCH.get_or_init(|| {
+        let raw = std::env::var("NOVEM_WATCH_VALUE").ok()?;
+        u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
+    })
+}
+
 impl Bus {
     pub fn new(policy: UnmappedPolicy) -> Self {
         Self {
@@ -144,6 +231,166 @@ impl Bus {
             policy,
             unmapped: BTreeMap::new(),
             irq_controller_index: None,
+            now: 0,
+            latched: std::collections::HashMap::new(),
+            pc: 0,
+            device_reads: AddrMap::default(),
+            last_hit: std::cell::Cell::new(0),
+            last_memory: std::cell::Cell::new(0),
+            generation: next_generation(),
+            map_generation: next_generation(),
+            code_pages: Default::default(),
+            code_epoch: 0,
+            code_writes: AddrMap::default(),
+            active: Vec::new(),
+            irq_touched: false,
+        }
+    }
+
+    /// True if the device accesses since the last call may have changed
+    /// what the interrupt controller tells the cores: one of them went to
+    /// the controller, or an interrupt line changed.
+    pub fn take_irq_news(&mut self) -> bool {
+        let touched = std::mem::take(&mut self.irq_touched);
+        touched
+            || self
+                .irq_controller_mut()
+                .is_none_or(|gic| gic.lines_changed())
+    }
+
+    fn find_active(&mut self) {
+        self.active = self
+            .mappings
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| matches!(&m.target, Target::Device(d) if d.is_active()))
+            .map(|(index, _)| index)
+            .collect();
+    }
+
+    /// See [`Bus::map_generation`]'s field.
+    #[inline]
+    pub fn map_generation(&self) -> u64 {
+        self.map_generation
+    }
+
+    /// Bumped whenever a page holding translated code is written.
+    #[inline]
+    pub fn code_epoch(&self) -> u64 {
+        self.code_epoch
+    }
+
+    /// Records that a core translated code from the page at `paddr`, so
+    /// writes to it go through the bus and invalidate the translation.
+    pub fn mark_code(&mut self, paddr: u64) {
+        if self.code_pages.insert(paddr >> 12) {
+            // Drop the write pointers cores may hold for the page.
+            self.generation = next_generation();
+        }
+    }
+
+    /// How often the page at `paddr` held code that was then written.
+    pub fn code_writes(&self, paddr: u64) -> u32 {
+        self.code_writes.get(&(paddr >> 12)).copied().unwrap_or(0)
+    }
+
+    /// Forgets how often pages lost their code, so all of them can be
+    /// translated again.
+    pub fn clear_code_writes(&mut self) {
+        self.code_writes.clear();
+    }
+
+    #[inline]
+    fn touch_code(&mut self, addr: u64, len: u64) {
+        if self.code_pages.is_empty() {
+            return;
+        }
+        let first = addr >> 12;
+        let last = addr.saturating_add(len.max(1) - 1) >> 12;
+        for page in first..=last {
+            if self.code_pages.remove(&page) {
+                self.code_epoch += 1;
+                *self.code_writes.entry(page).or_default() += 1;
+            }
+        }
+    }
+
+    /// See [`Bus::host_page`].
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The host address of the RAM or ROM page at `paddr` (4 KiB aligned),
+    /// for cores that access memory directly. Writes need writable memory.
+    /// The pointer stays valid until [`Bus::generation`] changes. Accesses
+    /// through it skip the region counters and the write watches, so
+    /// nothing is handed out for writes while a watch is set.
+    pub fn host_page(&mut self, paddr: u64, write: bool) -> Option<*mut u8> {
+        if write && (watch_range().is_some() || watch_value().is_some()) {
+            return None;
+        }
+        if write && self.code_pages.contains(&(paddr >> 12)) {
+            return None;
+        }
+        let idx = self.find(paddr)?;
+        let mapping = &mut self.mappings[idx];
+        if paddr.checked_add(0x1000)? > mapping.end || mapping.start & 0xFFF != 0 {
+            return None;
+        }
+        let offset = paddr - mapping.start;
+        match &mut mapping.target {
+            Target::Memory(memory) if !write || memory.is_writable() => memory.page_ptr(offset),
+            _ => None,
+        }
+    }
+
+    /// Records the program counter of the instruction about to access the
+    /// bus.
+    pub fn set_pc(&mut self, pc: u64) {
+        self.pc = pc;
+    }
+
+    /// The most-read device registers: address, read count and the program
+    /// counter of the last read.
+    pub fn hot_device_registers(&self, count: usize) -> Vec<(u64, u64, u64)> {
+        let mut hot: Vec<(u64, u64, u64)> = self
+            .device_reads
+            .iter()
+            .map(|(addr, (reads, pc))| (*addr, *reads, *pc))
+            .collect();
+        hot.sort_by_key(|(_, reads, _)| std::cmp::Reverse(*reads));
+        hot.truncate(count);
+        hot
+    }
+
+    /// Sets the machine time devices see on the next accesses.
+    pub fn set_now(&mut self, now: Cycles) {
+        self.now = now;
+    }
+
+    pub fn now(&self) -> Cycles {
+        self.now
+    }
+
+    /// Moves every device's clock to `now`.
+    /// The earliest [`Device::next_event`] of the active devices.
+    pub fn next_device_event(&self) -> Option<Cycles> {
+        self.active
+            .iter()
+            .filter_map(|&index| match &self.mappings[index].target {
+                Target::Device(device) => device.next_event(),
+                _ => None,
+            })
+            .min()
+    }
+
+    pub fn tick_devices(&mut self, now: Cycles) {
+        self.now = now;
+        for &index in &self.active {
+            if let Target::Device(device) = &mut self.mappings[index].target {
+                device.tick(now);
+            }
         }
     }
 
@@ -173,6 +420,79 @@ impl Bus {
         device: Box<dyn Device>,
     ) -> Result<(), BusError> {
         self.insert(name.into(), base, len, Target::Device(device))
+    }
+
+    /// Removes the mapping called `name`. True if there was one.
+    pub fn unmap(&mut self, name: &str) -> bool {
+        let Some(index) = self.mappings.iter().position(|m| m.name == name) else {
+            return false;
+        };
+        self.mappings.remove(index);
+        self.find_active();
+        self.generation = next_generation();
+        self.map_generation = next_generation();
+        self.last_hit.set(0);
+        self.last_memory.set(0);
+        self.irq_controller_index = None;
+        true
+    }
+
+    /// Copies `buf.len()` bytes of memory from `addr`. Fails on devices
+    /// and unmapped addresses.
+    pub fn read_block(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), BusError> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let at = addr.wrapping_add(done as u64);
+            let unmapped = BusError::Unmapped {
+                addr: at,
+                kind: AccessKind::Read,
+                size: AccessSize::Byte,
+            };
+            let idx = self.find(at).ok_or(unmapped)?;
+            let mapping = &self.mappings[idx];
+            let Target::Memory(memory) = &mapping.target else {
+                return Err(BusError::Unmapped {
+                    addr: at,
+                    kind: AccessKind::Read,
+                    size: AccessSize::Byte,
+                });
+            };
+            let offset = at - mapping.start;
+            let room = (mapping.end - at) as usize;
+            let len = room.min(buf.len() - done);
+            if !memory.read_into(offset, &mut buf[done..done + len]) {
+                return Err(BusError::Unmapped {
+                    addr: at,
+                    kind: AccessKind::Read,
+                    size: AccessSize::Byte,
+                });
+            }
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Runs every device's waiting bus-master transfers.
+    pub fn run_dma(&mut self) {
+        for slot in 0..self.active.len() {
+            let index = self.active[slot];
+            let pending = matches!(
+                &self.mappings[index].target,
+                Target::Device(device) if device.dma_pending()
+            );
+            if !pending {
+                continue;
+            }
+            // Take the device out so it can reach the rest of the bus.
+            let mut target = std::mem::replace(
+                &mut self.mappings[index].target,
+                Target::Memory(Memory::ram(0)),
+            );
+            if let Target::Device(device) = &mut target {
+                device.run_dma(&mut BusDma { bus: self });
+            }
+            self.mappings[index].target = target;
+        }
     }
 
     /// The interrupt controller on the bus, if one is mapped. Cores reach it
@@ -238,13 +558,41 @@ impl Bus {
                 writes: 0,
             },
         );
+        // Indices after the new mapping moved.
+        self.find_active();
+        self.generation = next_generation();
+        self.map_generation = next_generation();
+        self.irq_controller_index = None;
+        self.last_hit.set(0);
+        self.last_memory.set(0);
         Ok(())
     }
 
+    #[inline]
     fn find(&self, addr: u64) -> Option<usize> {
+        let last = self.last_hit.get();
+        if let Some(mapping) = self.mappings.get(last)
+            && addr >= mapping.start
+            && addr < mapping.end
+        {
+            return Some(last);
+        }
+        let memory = self.last_memory.get();
+        if let Some(mapping) = self.mappings.get(memory)
+            && addr >= mapping.start
+            && addr < mapping.end
+        {
+            return Some(memory);
+        }
         let idx = self.mappings.partition_point(|m| m.start <= addr);
         let candidate = idx.checked_sub(1)?;
-        (addr < self.mappings[candidate].end).then_some(candidate)
+        let hit = (addr < self.mappings[candidate].end).then_some(candidate)?;
+        if matches!(self.mappings[hit].target, Target::Memory(_)) {
+            self.last_memory.set(hit);
+        } else {
+            self.last_hit.set(hit);
+        }
+        Some(hit)
     }
 
     fn locate(&self, addr: u64, size: AccessSize) -> Result<Option<(usize, u64)>, BusError> {
@@ -272,20 +620,47 @@ impl Bus {
     ) -> Result<u64, BusError> {
         match self.policy {
             UnmappedPolicy::Fault => Err(BusError::Unmapped { addr, kind, size }),
-            UnmappedPolicy::Log => {
+            UnmappedPolicy::Log | UnmappedPolicy::Latch => {
+                let now = self.now;
                 let record = self.unmapped.entry((addr, kind)).or_insert(UnmappedRecord {
                     addr,
                     kind,
                     size,
                     count: 0,
                     last_value: None,
+                    first_at: now,
+                    last_at: now,
+                    last_pc: 0,
                 });
                 record.count += 1;
+                record.last_at = now;
+                record.last_pc = self.pc;
                 record.size = record.size.max(size);
                 if value.is_some() {
                     record.last_value = value;
                 }
-                Ok(0)
+                if self.policy != UnmappedPolicy::Latch {
+                    return Ok(0);
+                }
+                let bytes = size.bytes() as u64;
+                if let Some(value) = value {
+                    for index in 0..bytes {
+                        self.latched
+                            .insert(addr.wrapping_add(index), (value >> (8 * index)) as u8);
+                    }
+                    Ok(0)
+                } else {
+                    let mut out = 0u64;
+                    for index in 0..bytes {
+                        let byte = self
+                            .latched
+                            .get(&addr.wrapping_add(index))
+                            .copied()
+                            .unwrap_or(0);
+                        out |= u64::from(byte) << (8 * index);
+                    }
+                    Ok(out)
+                }
             }
         }
     }
@@ -295,9 +670,27 @@ impl Bus {
             return self.unmapped(addr, AccessKind::Read, size, None);
         };
         self.mappings[idx].reads += 1;
+        let now = self.now;
         let value = match &mut self.mappings[idx].target {
             Target::Memory(memory) => memory.read(offset, size).unwrap_or(0),
-            Target::Device(device) => device.read(offset, size),
+            Target::Device(device) => {
+                self.irq_touched |= self.irq_controller_index.is_none_or(|i| i == idx);
+                device.tick(now);
+                let entry = self.device_reads.entry(addr).or_default();
+                entry.0 += 1;
+                entry.1 = self.pc;
+                let value = device.read(offset, size);
+                if let Some((base, len)) = watch_range()
+                    && addr >= base
+                    && addr < base + len
+                {
+                    crate::diag::trace(format_args!(
+                        "watch read {addr:#x} -> {value:#x} pc={:#x}",
+                        self.pc
+                    ));
+                }
+                value
+            }
         };
         Ok(value & size.mask())
     }
@@ -309,8 +702,18 @@ impl Bus {
             && addr < base + len
         {
             crate::diag::trace(format_args!(
-                "watch write {addr:#x} <- {value:#x} size={:?}",
-                size
+                "watch write {addr:#x} <- {value:#x} size={:?} pc={:#x}",
+                size, self.pc
+            ));
+        }
+        if let Some(watched) = watch_value()
+            && value & 0xFFFF_FFFF == watched
+            && (crate::diag::enabled("NOVEM_WATCH_VALUE_DRAM")
+                || !(0x4_0000_0000..0x5_0000_0000).contains(&addr))
+        {
+            crate::diag::trace(format_args!(
+                "watch value {addr:#x} <- {value:#x} pc={:#x}",
+                self.pc
             ));
         }
         let Some((idx, offset)) = self.locate(addr, size)? else {
@@ -318,7 +721,9 @@ impl Bus {
                 .unmapped(addr, AccessKind::Write, size, Some(value))
                 .map(drop);
         };
+        self.touch_code(addr, size.bytes() as u64);
         self.mappings[idx].writes += 1;
+        let now = self.now;
         let mapping = &mut self.mappings[idx];
         match &mut mapping.target {
             Target::Memory(memory) => {
@@ -332,7 +737,9 @@ impl Bus {
                 }
             }
             Target::Device(device) => {
+                device.tick(now);
                 device.write(offset, size, value);
+                self.irq_touched |= self.irq_controller_index.is_none_or(|i| i == idx);
                 Ok(())
             }
         }
@@ -375,6 +782,7 @@ impl Bus {
         if bytes.is_empty() {
             return Ok(());
         }
+        self.touch_code(addr, bytes.len() as u64);
         let Some(idx) = self.find(addr) else {
             return Err(BusError::Unmapped {
                 addr,
@@ -423,6 +831,32 @@ impl Bus {
             .collect()
     }
 
+    /// State summaries from every device that has one.
+    pub fn describe_devices(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for mapping in &self.mappings {
+            if let Target::Device(device) = &mapping.target
+                && let Some(text) = device.describe()
+            {
+                out.push((mapping.name.clone(), text));
+            }
+        }
+        out
+    }
+
+    /// The most-read register offsets of every device that counts them.
+    pub fn hot_device_reads(&self, per_device: usize) -> Vec<(String, u64, u64, u64)> {
+        let mut out = Vec::new();
+        for mapping in &self.mappings {
+            if let Target::Device(device) = &mapping.target {
+                for (offset, count) in device.hot_reads().into_iter().take(per_device) {
+                    out.push((mapping.name.clone(), mapping.start, offset, count));
+                }
+            }
+        }
+        out
+    }
+
     pub fn unmapped_accesses(&self) -> impl Iterator<Item = &UnmappedRecord> {
         self.unmapped.values()
     }
@@ -433,6 +867,7 @@ impl Bus {
 
     pub fn clear_unmapped_log(&mut self) {
         self.unmapped.clear();
+        self.latched.clear();
     }
 
     pub fn reset_devices(&mut self) {
@@ -545,6 +980,17 @@ mod tests {
         assert_eq!(records[0].size, AccessSize::Word);
         assert_eq!(records[1].kind, AccessKind::Write);
         assert_eq!(records[1].last_value, Some(0x1234));
+    }
+
+    #[test]
+    fn latch_policy_reads_back_writes() {
+        let mut bus = bus();
+        bus.set_policy(UnmappedPolicy::Latch);
+        bus.write_u32(0x3000_0010, 0x1122_3344).unwrap();
+        assert_eq!(bus.read_u32(0x3000_0010).unwrap(), 0x1122_3344);
+        assert_eq!(bus.read_u8(0x3000_0011).unwrap(), 0x33);
+        assert_eq!(bus.read_u32(0x3000_0020).unwrap(), 0);
+        assert_eq!(bus.unmapped_count(), 4);
     }
 
     #[test]

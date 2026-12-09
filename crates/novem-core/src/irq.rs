@@ -53,4 +53,104 @@ pub trait IrqController: Device {
     fn sysreg_read(&mut self, cpu: usize, reg: IccReg) -> u64;
 
     fn sysreg_write(&mut self, cpu: usize, reg: IccReg, value: u64);
+
+    /// True if an interrupt line changed since the controller last looked,
+    /// so a core's answer from [`IrqController::irq_pending`] may be stale.
+    fn lines_changed(&self) -> bool {
+        true
+    }
+}
+
+/// Interrupt lines peripherals drive, indexed by interrupt ID. Devices hold
+/// a shared handle and set levels or pulse edges; the interrupt controller
+/// picks the changes up when a core looks for pending interrupts.
+#[derive(Debug, Default)]
+pub struct IrqLines {
+    levels: [std::sync::atomic::AtomicU64; LINE_WORDS],
+    edges: [std::sync::atomic::AtomicU64; LINE_WORDS],
+    dirty: std::sync::atomic::AtomicU64,
+}
+
+/// 1024 interrupt IDs, the GICv3 SPI range included.
+pub const LINE_COUNT: u32 = 1024;
+const LINE_WORDS: usize = (LINE_COUNT / 64) as usize;
+
+pub type SharedIrqLines = std::sync::Arc<IrqLines>;
+
+impl IrqLines {
+    pub fn new() -> SharedIrqLines {
+        std::sync::Arc::new(Self::default())
+    }
+
+    /// Drives a level-sensitive line.
+    pub fn set(&self, line: u32, level: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(word) = self.levels.get((line / 64) as usize) else {
+            return;
+        };
+        let bit = 1u64 << (line % 64);
+        let old = if level {
+            word.fetch_or(bit, Relaxed)
+        } else {
+            word.fetch_and(!bit, Relaxed)
+        };
+        if (old & bit != 0) != level {
+            self.dirty.fetch_or(1 << (line / 64), Relaxed);
+        }
+    }
+
+    /// Signals an edge on a line, for edge-triggered sources.
+    pub fn pulse(&self, line: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if let Some(word) = self.edges.get((line / 64) as usize) {
+            word.fetch_or(1 << (line % 64), Relaxed);
+            self.dirty.fetch_or(1 << (line / 64), Relaxed);
+        }
+    }
+
+    pub fn level(&self, line: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.levels
+            .get((line / 64) as usize)
+            .is_some_and(|word| word.load(Relaxed) & (1 << (line % 64)) != 0)
+    }
+
+    /// True if a line changed since the controller last looked.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty.load(std::sync::atomic::Ordering::Relaxed) != 0
+    }
+
+    /// Takes the set of changed 64-line words, as a bit mask, and clears it.
+    pub fn take_dirty(&self) -> u64 {
+        self.dirty.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The levels of the 64 lines in `word`.
+    pub fn levels_word(&self, word: usize) -> u64 {
+        self.levels[word].load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Takes and clears the pending edges of the 64 lines in `word`.
+    pub fn take_edges_word(&self, word: usize) -> u64 {
+        self.edges[word].swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_track_levels_edges_and_changes() {
+        let lines = IrqLines::new();
+        lines.set(100, true);
+        assert!(lines.level(100));
+        assert_eq!(lines.take_dirty(), 1 << 1);
+        lines.set(100, true);
+        assert_eq!(lines.take_dirty(), 0, "no change, nothing dirty");
+        lines.pulse(70);
+        assert_eq!(lines.take_dirty(), 1 << 1);
+        assert_eq!(lines.take_edges_word(1), 1 << 6);
+        assert_eq!(lines.take_edges_word(1), 0);
+    }
 }

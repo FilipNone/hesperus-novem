@@ -6,6 +6,28 @@ use crate::bus::AccessSize;
 const CHUNK_SHIFT: u32 = 20;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
 
+/// Little-endian load of 1, 2, 4 or 8 bytes, without a variable-length
+/// copy.
+#[inline(always)]
+fn load_le(bytes: &[u8]) -> u64 {
+    match bytes.len() {
+        1 => u64::from(bytes[0]),
+        2 => u64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        4 => u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+        _ => u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes")),
+    }
+}
+
+#[inline(always)]
+fn store_le(out: &mut [u8], value: u64) {
+    match out.len() {
+        1 => out[0] = value as u8,
+        2 => out.copy_from_slice(&(value as u16).to_le_bytes()),
+        4 => out.copy_from_slice(&(value as u32).to_le_bytes()),
+        _ => out[..8].copy_from_slice(&value.to_le_bytes()),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 enum Backing {
     Flat(Vec<u8>),
@@ -98,8 +120,36 @@ impl Memory {
         }
     }
 
+    /// The bytes at `start..start + len` when they sit in one allocation.
+    #[inline]
+    fn contiguous(&self, start: usize, len: usize) -> Option<&[u8]> {
+        match &self.backing {
+            Backing::Flat(data) => data.get(start..start + len),
+            Backing::Sparse(chunks) => {
+                let inner = start & (CHUNK_LEN - 1);
+                if inner + len > CHUNK_LEN {
+                    return None;
+                }
+                chunks[start >> CHUNK_SHIFT]
+                    .as_deref()
+                    .map(|chunk| &chunk[inner..inner + len])
+            }
+        }
+    }
+
+    #[inline]
     pub fn read(&self, offset: u64, size: AccessSize) -> Option<u64> {
-        let span = self.span(offset, size.bytes())?;
+        let len = size.bytes();
+        let span = self.span(offset, len)?;
+        if let Some(bytes) = self.contiguous(span.start, len) {
+            return Some(load_le(bytes));
+        }
+        if let Backing::Sparse(chunks) = &self.backing {
+            let inner = span.start & (CHUNK_LEN - 1);
+            if inner + len <= CHUNK_LEN && chunks[span.start >> CHUNK_SHIFT].is_none() {
+                return Some(0);
+            }
+        }
         let mut value = 0u64;
         for (i, at) in span.enumerate() {
             value |= u64::from(self.byte(at)) << (8 * i);
@@ -112,12 +162,32 @@ impl Memory {
         if !self.writable {
             return false;
         }
-        let Some(span) = self.span(offset, size.bytes()) else {
+        let len = size.bytes();
+        let Some(span) = self.span(offset, len) else {
             return false;
         };
         let bytes = value.to_le_bytes();
-        for (i, at) in span.enumerate() {
-            *self.byte_mut(at) = bytes[i];
+        let start = span.start;
+        let fast = match &mut self.backing {
+            Backing::Flat(data) => {
+                store_le(&mut data[start..start + len], value);
+                true
+            }
+            Backing::Sparse(chunks) => {
+                let inner = start & (CHUNK_LEN - 1);
+                match chunks[start >> CHUNK_SHIFT].as_deref_mut() {
+                    Some(chunk) if inner + len <= CHUNK_LEN => {
+                        store_le(&mut chunk[inner..inner + len], value);
+                        true
+                    }
+                    _ => false,
+                }
+            }
+        };
+        if !fast {
+            for (i, at) in span.enumerate() {
+                *self.byte_mut(at) = bytes[i];
+            }
         }
         true
     }
@@ -127,10 +197,70 @@ impl Memory {
         let Some(span) = self.span(offset, bytes.len()) else {
             return false;
         };
-        for (at, byte) in span.zip(bytes) {
-            *self.byte_mut(at) = *byte;
+        match &mut self.backing {
+            Backing::Flat(data) => data[span].copy_from_slice(bytes),
+            Backing::Sparse(chunks) => {
+                let mut at = span.start;
+                let mut rest = bytes;
+                while !rest.is_empty() {
+                    let inner = at & (CHUNK_LEN - 1);
+                    let take = rest.len().min(CHUNK_LEN - inner);
+                    let (head, tail) = rest.split_at(take);
+                    let chunk = chunks[at >> CHUNK_SHIFT]
+                        .get_or_insert_with(|| vec![0; CHUNK_LEN].into_boxed_slice());
+                    chunk[inner..inner + take].copy_from_slice(head);
+                    at += take;
+                    rest = tail;
+                }
+            }
         }
         true
+    }
+
+    /// Copies `out.len()` bytes at `offset` into `out`. False if the range
+    /// is out of bounds.
+    pub fn read_into(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some(span) = self.span(offset, out.len()) else {
+            return false;
+        };
+        match &self.backing {
+            Backing::Flat(data) => out.copy_from_slice(&data[span]),
+            Backing::Sparse(chunks) => {
+                let mut at = span.start;
+                let mut rest = &mut out[..];
+                while !rest.is_empty() {
+                    let inner = at & (CHUNK_LEN - 1);
+                    let take = rest.len().min(CHUNK_LEN - inner);
+                    let (head, tail) = rest.split_at_mut(take);
+                    match &chunks[at >> CHUNK_SHIFT] {
+                        Some(chunk) => head.copy_from_slice(&chunk[inner..inner + take]),
+                        None => head.fill(0),
+                    }
+                    at += take;
+                    rest = tail;
+                }
+            }
+        }
+        true
+    }
+
+    /// The host address of the 4 KiB page at `offset`, allocating a sparse
+    /// chunk if needed. `None` if the page isn't page-aligned and in range.
+    pub fn page_ptr(&mut self, offset: u64) -> Option<*mut u8> {
+        if offset & 0xFFF != 0 {
+            return None;
+        }
+        let span = self.span(offset, 0x1000)?;
+        let start = span.start;
+        match &mut self.backing {
+            Backing::Flat(data) => Some(data[start..start + 0x1000].as_mut_ptr()),
+            Backing::Sparse(chunks) => {
+                let chunk = &mut chunks[start >> CHUNK_SHIFT];
+                let chunk = chunk.get_or_insert_with(|| vec![0; CHUNK_LEN].into_boxed_slice());
+                let inner = start & (CHUNK_LEN - 1);
+                Some(chunk[inner..inner + 0x1000].as_mut_ptr())
+            }
+        }
     }
 
     /// Copies a range out. Useful for dumps and for tests.

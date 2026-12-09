@@ -3,9 +3,8 @@
 
 //! Stage 1 address translation for the AArch64 core.
 //!
-//! Only the 4KB granule is modelled: U-Boot maps with `TCR_ELx.TG0 = 4K` and
-//! the shipping kernel is built with 4KB pages. Anything else raises a
-//! translation fault so it shows up instead of silently misbehaving.
+//! All three granules are modelled: U-Boot and the kernel map with 4KB
+//! pages, and the camera application with 64KB pages.
 
 use crate::bus::Bus;
 
@@ -24,7 +23,6 @@ pub(crate) struct Translation {
 }
 
 const TABLE_MASK: u64 = 0x0000_FFFF_FFFF_F000;
-const PAGE_SHIFT: u32 = 12;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Entry {
@@ -46,42 +44,57 @@ pub struct TlbStats {
     pub misses: u64,
 }
 
-const L3_ENTRIES: usize = 512;
-const L2_ENTRIES: usize = 256;
-const L1_ENTRIES: usize = 64;
+/// Mapping sizes the TLB keeps apart, as log2 of the size: 4KB, 16KB and
+/// 64KB pages, then the block sizes of the three granules.
+const SIZE_SHIFTS: [u32; 7] = [12, 14, 16, 21, 25, 29, 30];
+const ENTRIES: usize = 256;
 
 #[derive(Debug)]
 pub struct Tlb {
-    l3: Vec<Entry>,
-    l2: Vec<Entry>,
-    l1: Vec<Entry>,
+    tables: Vec<Vec<Entry>>,
+    /// Bit n set when SIZE_SHIFTS[n] holds a valid entry.
+    in_use: u8,
+    /// The entry that answered last, tried before the tables.
+    last: Entry,
+    /// Bumped whenever cached translations may have changed.
+    pub(crate) generation: u64,
     pub stats: TlbStats,
 }
 
 impl Tlb {
     pub(crate) fn new() -> Self {
         Self {
-            l3: vec![Entry::default(); L3_ENTRIES],
-            l2: vec![Entry::default(); L2_ENTRIES],
-            l1: vec![Entry::default(); L1_ENTRIES],
+            tables: vec![vec![Entry::default(); ENTRIES]; SIZE_SHIFTS.len()],
+            in_use: 0,
+            last: Entry::default(),
+            generation: 0,
             stats: TlbStats::default(),
         }
     }
 
-    fn slot(table: &[Entry], vaddr: u64, shift: u32) -> usize {
-        ((vaddr >> shift) as usize) % table.len()
+    fn slot(vaddr: u64, shift: u32) -> usize {
+        ((vaddr >> shift) as usize) % ENTRIES
     }
 
-    fn lookup(&self, vaddr: u64, asid: u16, regime: u8) -> Option<Entry> {
-        let candidates = [(&self.l1, 30), (&self.l2, 21), (&self.l3, PAGE_SHIFT)];
-        for (table, shift) in candidates {
-            let entry = table[Self::slot(table, vaddr, shift)];
-            if entry.valid
-                && entry.regime == regime
-                && (entry.global || entry.asid == asid)
-                && vaddr >= entry.vbase
-                && vaddr < entry.vbase.wrapping_add(entry.size)
-            {
+    fn matches(entry: &Entry, vaddr: u64, asid: u16, regime: u8) -> bool {
+        entry.valid
+            && entry.regime == regime
+            && (entry.global || entry.asid == asid)
+            && vaddr >= entry.vbase
+            && vaddr < entry.vbase.wrapping_add(entry.size)
+    }
+
+    fn lookup(&mut self, vaddr: u64, asid: u16, regime: u8) -> Option<Entry> {
+        if Self::matches(&self.last, vaddr, asid, regime) {
+            return Some(self.last);
+        }
+        for (class, shift) in SIZE_SHIFTS.iter().enumerate() {
+            if self.in_use & (1 << class) == 0 {
+                continue;
+            }
+            let entry = self.tables[class][Self::slot(vaddr, *shift)];
+            if Self::matches(&entry, vaddr, asid, regime) {
+                self.last = entry;
                 return Some(entry);
             }
         }
@@ -89,21 +102,25 @@ impl Tlb {
     }
 
     fn insert(&mut self, entry: Entry) {
-        let (table, shift) = if entry.size >= 1 << 30 {
-            (&mut self.l1, 30)
-        } else if entry.size >= 1 << 21 {
-            (&mut self.l2, 21)
-        } else {
-            (&mut self.l3, PAGE_SHIFT)
-        };
-        let slot = Self::slot(table, entry.vbase, shift);
-        table[slot] = entry;
+        let class = SIZE_SHIFTS
+            .iter()
+            .rposition(|shift| entry.size >= 1u64 << shift)
+            .unwrap_or(0);
+        let slot = Self::slot(entry.vbase, SIZE_SHIFTS[class]);
+        self.tables[class][slot] = entry;
+        self.in_use |= 1 << class;
+        self.last = entry;
     }
 
     pub(crate) fn invalidate_all(&mut self) {
-        for entry in self.l3.iter_mut().chain(&mut self.l2).chain(&mut self.l1) {
-            entry.valid = false;
+        for table in &mut self.tables {
+            for entry in table.iter_mut() {
+                entry.valid = false;
+            }
         }
+        self.in_use = 0;
+        self.last.valid = false;
+        self.generation += 1;
     }
 
     /// Invalidates entries selected by a TLBI operand. The operand only
@@ -112,7 +129,9 @@ impl Tlb {
     pub(crate) fn invalidate_operand(&mut self, operand: u64) {
         const MASK: u64 = 0xFFF_FFFF_FFFF;
         let wanted = operand & MASK;
-        for table in [&mut self.l3, &mut self.l2, &mut self.l1] {
+        self.last.valid = false;
+        self.generation += 1;
+        for table in &mut self.tables {
             for entry in table.iter_mut() {
                 if !entry.valid {
                     continue;
@@ -132,7 +151,9 @@ impl Tlb {
     }
 
     pub(crate) fn invalidate_asid(&mut self, asid: u16) {
-        for table in [&mut self.l3, &mut self.l2, &mut self.l1] {
+        self.last.valid = false;
+        self.generation += 1;
+        for table in &mut self.tables {
             for entry in table.iter_mut() {
                 if entry.valid && !entry.global && entry.asid == asid {
                     entry.valid = false;
@@ -172,19 +193,25 @@ impl Aarch64 {
         }
     }
 
-    /// True when the selected translation table base uses the 4KB granule.
-    /// TG0 encodes it as 0b00, while TG1 uses its own encoding: the kernel
-    /// writes 0b10 for 4KB (`TCR_TG1_4K`), 0b01 for 16KB and 0b11 for 64KB.
-    fn granule_supported(&self, tcr: u64, high: bool) -> bool {
-        let tg = if high {
-            (tcr >> 30) & 3
-        } else {
-            (tcr >> 14) & 3
-        };
+    /// The page size the selected table base uses, as log2 bytes. TG0 and
+    /// TG1 encode the granules differently: TG0 is 0b00 for 4KB, 0b01 for
+    /// 64KB and 0b10 for 16KB; TG1 is 0b10 for 4KB, 0b01 for 16KB and 0b11
+    /// for 64KB. The reserved encodings give `None`.
+    fn granule_shift(&self, tcr: u64, high: bool) -> Option<u32> {
         if high {
-            matches!(tg, 0b00 | 0b10)
+            match (tcr >> 30) & 3 {
+                0b10 => Some(12),
+                0b01 => Some(14),
+                0b11 => Some(16),
+                _ => None,
+            }
         } else {
-            tg == 0b00
+            match (tcr >> 14) & 3 {
+                0b00 => Some(12),
+                0b10 => Some(14),
+                0b01 => Some(16),
+                _ => None,
+            }
         }
     }
 
@@ -205,7 +232,7 @@ impl Aarch64 {
             return Ok(Translation { paddr: vaddr });
         }
 
-        let (ttbr, tcr, asid, va_bits) = if regime == 0 {
+        let (ttbr, granule, asid, va_bits) = if regime == 0 {
             let tcr = self.tcr[1];
             let t0sz = tcr & 0x3F;
             let t1sz = (tcr >> 16) & 0x3F;
@@ -227,20 +254,20 @@ impl Aarch64 {
                 if tcr & (1 << 7) != 0 {
                     return Err(self.translation_fault(0, vaddr, access));
                 }
-                if !self.granule_supported(tcr, false) {
+                let Some(granule) = self.granule_shift(tcr, false) else {
                     return Err(self.translation_fault(0, vaddr, access));
-                }
+                };
                 let ttbr = self.ttbr0[1];
-                (ttbr, tcr, self.asid(ttbr), va0)
+                (ttbr, granule, self.asid(ttbr), va0)
             } else if in_high {
                 if tcr & (1 << 23) != 0 {
                     return Err(self.translation_fault(0, vaddr, access));
                 }
-                if !self.granule_supported(tcr, true) {
+                let Some(granule) = self.granule_shift(tcr, true) else {
                     return Err(self.translation_fault(0, vaddr, access));
-                }
+                };
                 let ttbr = self.ttbr1[1];
-                (ttbr, tcr, self.asid(ttbr), va1)
+                (ttbr, granule, self.asid(ttbr), va1)
             } else {
                 return Err(self.translation_fault(0, vaddr, access));
             }
@@ -250,13 +277,12 @@ impl Aarch64 {
             if va_bits < 64 && vaddr >= (1u64 << va_bits) {
                 return Err(self.translation_fault(0, vaddr, access));
             }
-            if !self.granule_supported(tcr, false) {
+            let Some(granule) = self.granule_shift(tcr, false) else {
                 return Err(self.translation_fault(0, vaddr, access));
-            }
+            };
             let ttbr = self.ttbr0[regime];
-            (ttbr, tcr, self.asid(ttbr), va_bits)
+            (ttbr, granule, self.asid(ttbr), va_bits)
         };
-        let _ = tcr;
 
         if !self.no_tlb
             && let Some(entry) = self
@@ -267,7 +293,16 @@ impl Aarch64 {
             self.tlb.stats.hits += 1;
             let cached = entry.pbase.wrapping_add(vaddr - entry.vbase);
             if self.tlb_check {
-                match self.walk(bus, vaddr, ttbr, va_bits, access, el, asid, regime as u8) {
+                match self.walk(
+                    bus,
+                    vaddr,
+                    ttbr,
+                    (va_bits, granule),
+                    access,
+                    el,
+                    asid,
+                    regime as u8,
+                ) {
                     Ok(fresh) if fresh.paddr != cached => {
                         crate::diag::trace(format_args!(
                             "stale TLB for {vaddr:#x}: cached {cached:#x} fresh {:#x} at pc={:#x}",
@@ -280,7 +315,16 @@ impl Aarch64 {
             return Ok(Translation { paddr: cached });
         }
         self.tlb.stats.misses += 1;
-        self.walk(bus, vaddr, ttbr, va_bits, access, el, asid, regime as u8)
+        self.walk(
+            bus,
+            vaddr,
+            ttbr,
+            (va_bits, granule),
+            access,
+            el,
+            asid,
+            regime as u8,
+        )
     }
 
     /// Walks the translation tables without consulting the TLB.
@@ -290,32 +334,34 @@ impl Aarch64 {
         bus: &mut Bus,
         vaddr: u64,
         ttbr: u64,
-        va_bits: u64,
+        (va_bits, granule): (u64, u32),
         access: Access,
         el: u8,
         asid: u16,
         regime: u8,
     ) -> Result<Translation, Trap> {
-        let start_level = if va_bits > 39 {
-            0
-        } else if va_bits > 30 {
-            1
-        } else if va_bits > 21 {
-            2
-        } else {
-            3
-        };
+        // Each level resolves granule - 3 bits; the walk starts at the level
+        // that leaves no more than that above the page offset.
+        let stride = granule - 3;
+        let va_bits = va_bits as u32;
+        let levels = va_bits.saturating_sub(granule).div_ceil(stride).clamp(1, 4);
+        let start_level = (4 - levels) as u8;
         let mut table = ttbr & TABLE_MASK;
         let mut level = start_level;
         let trace = self.trace_walk == Some(vaddr);
         if trace {
             crate::diag::trace(format_args!(
-                "walk va={vaddr:#x} ttbr={ttbr:#x} va_bits={va_bits} start_level={start_level}"
+                "walk va={vaddr:#x} ttbr={ttbr:#x} va_bits={va_bits} granule={granule} start_level={start_level}"
             ));
         }
         loop {
-            let shift = PAGE_SHIFT + 9 * (3 - u32::from(level));
-            let index = (vaddr >> shift) & 0x1FF;
+            let shift = granule + stride * (3 - u32::from(level));
+            let bits = if level == start_level {
+                (va_bits - shift).min(stride + 4)
+            } else {
+                stride
+            };
+            let index = (vaddr >> shift) & ((1u64 << bits) - 1);
             let desc_addr = table.wrapping_add(index * 8);
             let desc = match bus.read_u64(desc_addr) {
                 Ok(desc) => desc,
@@ -341,14 +387,14 @@ impl Aarch64 {
                 if !is_table {
                     return Err(self.translation_fault(level, vaddr, access));
                 }
-                return self.finish_mapping(desc, level, vaddr, access, el, asid, regime);
+                return self.finish_mapping(desc, shift, level, vaddr, access, el, asid, regime);
             }
             if is_table {
                 table = desc & TABLE_MASK;
                 level += 1;
                 continue;
             }
-            return self.finish_mapping(desc, level, vaddr, access, el, asid, regime);
+            return self.finish_mapping(desc, shift, level, vaddr, access, el, asid, regime);
         }
     }
 
@@ -356,6 +402,7 @@ impl Aarch64 {
     fn finish_mapping(
         &mut self,
         desc: u64,
+        shift: u32,
         level: u8,
         vaddr: u64,
         access: Access,
@@ -363,7 +410,6 @@ impl Aarch64 {
         asid: u16,
         regime: u8,
     ) -> Result<Translation, Trap> {
-        let shift = PAGE_SHIFT + 9 * (3 - u32::from(level));
         let size = 1u64 << shift;
         let vbase = vaddr & !(size - 1);
         let pbase = (desc & TABLE_MASK) & !(size - 1);
@@ -429,5 +475,59 @@ impl Aarch64 {
             Access::Read => Trap::data_abort(status, false, vaddr),
             Access::Write => Trap::data_abort(status, true, vaddr),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aarch64::Aarch64Config;
+    use crate::bus::UnmappedPolicy;
+    use crate::memory::Memory;
+
+    const AF: u64 = 1 << 10;
+
+    fn cpu_with_tables(tcr: u64) -> (Aarch64, Bus) {
+        let mut bus = Bus::new(UnmappedPolicy::Fault);
+        bus.map_memory("ram", 0x4000_0000, Memory::ram(0x4_0000))
+            .unwrap();
+        let mut cpu = Aarch64::new(Aarch64Config::default());
+        cpu.tcr[1] = tcr;
+        cpu.ttbr0[1] = 0x4000_0000;
+        cpu.sctlr[1] |= 1;
+        (cpu, bus)
+    }
+
+    #[test]
+    fn walks_64kb_granule_tables() {
+        // 39-bit addresses with 64KB pages: the walk starts at level 2,
+        // whose blocks are 512MB.
+        let (mut cpu, mut bus) = cpu_with_tables(25 | (0b01 << 14));
+        bus.write_u64(0x4000_0000, 0x4001_0000 | 0b11).unwrap();
+        bus.write_u64(0x4000_0008, 0x6000_0000 | AF | 0b01).unwrap();
+        bus.write_u64(0x4001_0000 + 2 * 8, 0x4050_0000 | AF | 0b11)
+            .unwrap();
+        let page = cpu.translate(&mut bus, 0x2_1234, Access::Read, 1).unwrap();
+        assert_eq!(page.paddr, 0x4050_1234);
+        let block = cpu
+            .translate(&mut bus, 0x2345_6789, Access::Read, 1)
+            .unwrap();
+        assert_eq!(block.paddr, 0x6345_6789);
+        // A second lookup in the same page comes from the TLB.
+        let hits = cpu.tlb.stats.hits;
+        cpu.translate(&mut bus, 0x2_FFF0, Access::Read, 1).unwrap();
+        assert_eq!(cpu.tlb.stats.hits, hits + 1);
+    }
+
+    #[test]
+    fn walks_4kb_granule_tables() {
+        // 39-bit addresses with 4KB pages start at level 1.
+        let (mut cpu, mut bus) = cpu_with_tables(25);
+        bus.write_u64(0x4000_0000, 0x4000_1000 | 0b11).unwrap();
+        bus.write_u64(0x4000_1000, 0x4000_2000 | 0b11).unwrap();
+        bus.write_u64(0x4000_2000 + 5 * 8, 0x4123_4000 | AF | 0b11)
+            .unwrap();
+        let page = cpu.translate(&mut bus, 0x5ABC, Access::Read, 1).unwrap();
+        assert_eq!(page.paddr, 0x4123_4ABC);
     }
 }

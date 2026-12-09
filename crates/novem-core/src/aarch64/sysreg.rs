@@ -193,6 +193,8 @@ fn stored(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) -> bool {
             | (_, 10, 4, _) // LOR / AMU
             | (_, 13, 5, _)
             | (0, 12, 1, 1) // DISR_EL1
+            | (1, 15, _, _) // Cortex-A53 CPUACTLR, CPUECTLR, CPUMERRSR
+            | (1, 11, 0, _) // Cortex-A53 L2CTLR, L2ECTLR
     )
 }
 
@@ -211,8 +213,12 @@ impl Aarch64 {
         crm: u32,
         op2: u32,
     ) -> Result<u64, Trap> {
+        self.effects += 1;
         if let Some(reg) = icc_reg(op1, crn, crm, op2).or_else(|| icc_reg_el23(op1, crn, crm, op2))
         {
+            // Only the CPU interface registers change what the controller
+            // says, acknowledging for one.
+            self.poll_due = true;
             let cpu = self.config.affinity as usize;
             return Ok(match bus.irq_controller_mut() {
                 Some(gic) => gic.sysreg_read(cpu, reg),
@@ -366,13 +372,20 @@ impl Aarch64 {
         op2: u32,
         value: u64,
     ) -> Result<(), Trap> {
+        self.effects += 1;
         if let Some(reg) = icc_reg(op1, crn, crm, op2).or_else(|| icc_reg_el23(op1, crn, crm, op2))
         {
+            self.poll_due = true;
             let cpu = self.config.affinity as usize;
             if let Some(gic) = bus.irq_controller_mut() {
                 gic.sysreg_write(cpu, reg, value);
             }
             return Ok(());
+        }
+        // SCTLR, HCR and SCR (CRn 1) and the TTBRs and TCR (CRn 2) change
+        // translation.
+        if op0 == 3 && (crn == 1 || crn == 2) {
+            self.tlb.generation += 1;
         }
 
         if reads_zero(op0, op1, crn, crm, op2) {
@@ -456,8 +469,14 @@ impl Aarch64 {
             CSSELR_EL1 => self.csselr_el1 = value,
             CNTKCTL_EL1 => self.cntkctl = value,
             CNTHCTL_EL2 => self.cnthctl = value,
-            CNTVOFF_EL2 => self.cntvoff = value,
-            CNTFRQ_EL0 => self.cntfrq = value & 0xFFFF_FFFF,
+            CNTVOFF_EL2 => {
+                self.cntvoff = value;
+                self.timer_check_at = 0;
+            }
+            CNTFRQ_EL0 => {
+                self.cntfrq = value & 0xFFFF_FFFF;
+                self.timer_check_at = 0;
+            }
             CNTP_TVAL_EL0 => self.timer_write_tval(TIMER_PHYS, value),
             CNTP_CTL_EL0 => self.timer_write_ctl(TIMER_PHYS, value),
             CNTP_CVAL_EL0 => self.timer_write_cval(TIMER_PHYS, value),

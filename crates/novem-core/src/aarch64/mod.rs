@@ -9,7 +9,15 @@
 //! the GICv3 CPU interface registers.
 
 mod exec;
+#[allow(unsafe_code)]
+mod fast;
+mod fp;
+#[allow(unsafe_code)]
+mod jit;
 mod mmu;
+mod neon;
+mod simd;
+mod spin;
 mod sysreg;
 mod timer;
 
@@ -24,8 +32,14 @@ use crate::sched::Cycles;
 use mmu::{Access, Tlb};
 use timer::Timer;
 
-const POLL_INTERVAL: u32 = 16;
 const HISTORY_LEN: usize = 32;
+/// Cycles a WFE sleeps before it wakes. The architecture lets WFE wake at
+/// any time, so firmware always re-checks its condition; sleeping this long
+/// hands the rest of a slice to the other cores.
+const WFE_SLEEP: Cycles = 4096;
+/// How long `step` sleeps in WFI with no timer armed. `run_for` cuts it to
+/// the end of the slice.
+const WFI_SLEEP: Cycles = 1 << 20;
 
 /// PPI numbers the generic timer drives, from the S9 device tree.
 // GICv3 numbers the redistributor's private interrupts as SGIs 0-15 and
@@ -156,6 +170,7 @@ pub struct Aarch64 {
     pub(crate) tco: bool,
     pub(crate) dit: bool,
     pub(crate) wfi: bool,
+    pub(crate) wfe: bool,
 
     pub(crate) elr: [u64; 4],
     pub(crate) spsr: [u64; 4],
@@ -197,12 +212,20 @@ pub struct Aarch64 {
     pub(crate) dczid_el0: u64,
 
     pub(crate) timers: [Timer; 4],
+    /// Machine cycle from which a timer can next change level.
+    pub(crate) timer_check_at: Cycles,
+    /// Host pointers for recently used RAM pages.
+    fast: fast::FastMap,
     pub(crate) exclusive: Option<Exclusive>,
     pub(crate) irq_line: bool,
     pub(crate) fiq_line: bool,
     pub(crate) irq_pending: bool,
     pub(crate) fiq_pending: bool,
-    pub(crate) poll_counter: u32,
+    /// Set when the interrupt controller may have changed its answer: at the
+    /// start of a slice, after device and system register accesses,
+    /// exceptions and timer changes. Nothing else can change it, so the
+    /// core only asks then.
+    pub(crate) poll_due: bool,
     pub(crate) tlb: Tlb,
     pub(crate) config: Aarch64Config,
     pub(crate) now: Cycles,
@@ -212,10 +235,14 @@ pub struct Aarch64 {
     history: [(u64, u32); HISTORY_LEN],
     history_pos: usize,
     traced_zero: bool,
-    trace_pc: Option<u64>,
+    trace_pc: std::collections::HashSet<u64>,
+    /// Only trace `trace_pc` hits whose x0 has this value.
+    trace_x0: Option<u64>,
     /// Diagnostic switches, sampled once so the hot path never reads the
     /// environment.
     pub(crate) no_tlb: bool,
+    /// `NOVEM_NO_SPIN_SKIP`: run idle loops instruction by instruction.
+    no_spin_skip: bool,
     pub(crate) tlb_check: bool,
     pub(crate) trace_mem: Option<u64>,
     pub(crate) trace_sp: bool,
@@ -230,6 +257,25 @@ pub struct Aarch64 {
     pub(crate) trace_timer: bool,
     pub(crate) trace_undef: bool,
     pub(crate) trace_walk: Option<u64>,
+    /// Addresses of firmware printf-style functions; reaching one prints the
+    /// formatted message to the trace output.
+    /// `NOVEM_PRINTF=pc[/n],...`: print a printf-style call at `pc` whose
+    /// format string is in register `n` (default 0).
+    printf_hooks: Vec<(u64, usize)>,
+    /// `NOVEM_POKE=pc:address:value`: store a 16-bit value at a physical
+    /// address whenever an instruction at `pc` runs. A debugging aid for
+    /// turning on firmware log flags.
+    pokes: Vec<(u64, u64, u16)>,
+    trace_exceptions: bool,
+    trace_waits: bool,
+    /// Bumped by anything an instruction does beyond registers and RAM
+    /// reads: stores, device and system register accesses, exceptions.
+    pub(crate) effects: u64,
+    spin: spin::SpinDetector,
+    /// The block translator, made on first use. `NOVEM_NO_JIT` turns it
+    /// off, and so does any diagnostic hook that needs every instruction.
+    jit: Option<Box<jit::Jit>>,
+    jit_wanted: bool,
 }
 
 impl fmt::Debug for Aarch64 {
@@ -260,6 +306,7 @@ fn pack_pstate(state: &Aarch64) -> u64 {
 
 impl Aarch64 {
     pub fn new(config: Aarch64Config) -> Self {
+        let affinity = config.affinity;
         let mut cpu = Self {
             x: [0; 31],
             sp: [0; 4],
@@ -278,6 +325,7 @@ impl Aarch64 {
             tco: false,
             dit: false,
             wfi: false,
+            wfe: false,
             elr: [0; 4],
             spsr: [0; 4],
             vbar: [0; 4],
@@ -323,12 +371,14 @@ impl Aarch64 {
                 Timer::new(TIMER_PPI_HYP),
                 Timer::new(TIMER_PPI_SECURE),
             ],
+            timer_check_at: 0,
+            fast: fast::FastMap::new(),
             exclusive: None,
             irq_line: false,
             fiq_line: false,
             irq_pending: false,
             fiq_pending: false,
-            poll_counter: 0,
+            poll_due: true,
             tlb: Tlb::new(),
             config,
             now: 0,
@@ -340,8 +390,19 @@ impl Aarch64 {
             traced_zero: false,
             trace_pc: std::env::var("NOVEM_TRACE_PC")
                 .ok()
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|a| {
+                            u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trace_x0: std::env::var("NOVEM_TRACE_X0")
+                .ok()
                 .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
             no_tlb: std::env::var_os("NOVEM_NO_TLB").is_some(),
+            no_spin_skip: std::env::var_os("NOVEM_NO_SPIN_SKIP").is_some(),
             tlb_check: std::env::var_os("NOVEM_TLB_CHECK").is_some(),
             trace_mem: std::env::var("NOVEM_TRACE_MEM")
                 .ok()
@@ -360,6 +421,43 @@ impl Aarch64 {
             trace_walk: std::env::var("NOVEM_TRACE_WALK")
                 .ok()
                 .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()),
+            printf_hooks: std::env::var("NOVEM_PRINTF")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|hook| {
+                            let (pc, reg) = hook.split_once('/').unwrap_or((hook, "0"));
+                            let pc =
+                                u64::from_str_radix(pc.trim().trim_start_matches("0x"), 16).ok()?;
+                            Some((pc, reg.trim().parse().ok()?))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trace_waits: std::env::var_os("NOVEM_TRACE_WAITS").is_some(),
+            effects: 0,
+            spin: spin::SpinDetector::default(),
+            jit: None,
+            jit_wanted: std::env::var_os("NOVEM_NO_JIT").is_none(),
+            pokes: std::env::var("NOVEM_POKE")
+                .ok()
+                .map(|v| {
+                    let hex =
+                        |a: &str| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok();
+                    v.split(',')
+                        .filter_map(|poke| {
+                            let mut parts = poke.split(':');
+                            Some((
+                                hex(parts.next()?)?,
+                                hex(parts.next()?)?,
+                                hex(parts.next()?)? as u16,
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            trace_exceptions: std::env::var("NOVEM_TRACE_EXC")
+                .is_ok_and(|cpus| cpus.split(',').any(|c| c.trim() == affinity.to_string())),
         };
         cpu.reset_state();
         cpu
@@ -374,6 +472,7 @@ impl Aarch64 {
         self.c = false;
         self.v = false;
         self.wfi = false;
+        self.wfe = false;
         self.exclusive = None;
         self.irq_pending = false;
         self.fiq_pending = false;
@@ -382,11 +481,20 @@ impl Aarch64 {
         for timer in &mut self.timers {
             timer.reset();
         }
+        self.timer_check_at = 0;
     }
 
     /// Sets the address the core starts executing from after reset.
     pub fn set_reset_vector(&mut self, addr: u64) {
         self.pc = addr;
+    }
+
+    /// Puts the core at `el` with SP_ELx selected and interrupts masked, the
+    /// state a loader leaves when it drops to a lower level with ERET.
+    pub fn set_exception_level(&mut self, el: u8) {
+        self.el = el.min(3);
+        self.sp_sel = true;
+        self.daif = 0xF;
     }
 
     pub fn config(&self) -> &Aarch64Config {
@@ -489,11 +597,19 @@ impl Aarch64 {
             0b110 => (n == v) && !z,
             _ => true,
         };
-        base != (cond & 1 == 1)
+        // NV (0b1111) means "always", like AL.
+        base != (cond & 1 == 1 && cond != 0xF)
     }
 
     pub(crate) fn daif_masked(&self, mask: u8) -> bool {
         self.daif & mask != 0
+    }
+
+    /// True if a pending interrupt is not masked, so the core takes it
+    /// before the next instruction.
+    pub(crate) fn interrupt_deliverable(&self) -> bool {
+        (self.irq_pending && !self.daif_masked(0b0010))
+            || (self.fiq_pending && !self.daif_masked(0b0001))
     }
 
     fn record(&mut self, pc: u64, word: u32) {
@@ -530,9 +646,11 @@ impl Aarch64 {
                 levels[index] = level;
             }
         }
+        self.timer_check_at = self.next_timer_change();
         if !changed.iter().any(|c| *c) {
             return;
         }
+        self.poll_due = true;
         let cpu = self.config.affinity as usize;
         if let Some(gic) = bus.irq_controller_mut() {
             for index in 0..4 {
@@ -542,6 +660,29 @@ impl Aarch64 {
                 }
             }
         }
+    }
+
+    /// The machine cycle at which the earliest enabled, unexpired timer
+    /// fires. Levels can't change before then unless a register is written.
+    fn next_timer_change(&self) -> Cycles {
+        if self.config.cpu_hz == 0 || self.cntfrq == 0 {
+            return Cycles::MAX;
+        }
+        let mut earliest = Cycles::MAX;
+        for (index, timer) in self.timers.iter().enumerate() {
+            if !timer.enabled || timer.expired {
+                continue;
+            }
+            let phys = if index == 1 {
+                timer.deadline.wrapping_add(self.cntvoff)
+            } else {
+                timer.deadline
+            };
+            let cycles = (u128::from(phys) * u128::from(self.config.cpu_hz))
+                .div_ceil(u128::from(self.cntfrq));
+            earliest = earliest.min(Cycles::try_from(cycles).unwrap_or(Cycles::MAX));
+        }
+        earliest
     }
 
     /// Cycles until the earliest armed timer, used to idle instead of spin.
@@ -610,10 +751,21 @@ impl Aarch64 {
         esr: Option<u64>,
         far: Option<u64>,
     ) {
+        self.effects += 1;
+        self.poll_due = true;
         let from_lower = target > self.el;
         let sp_was_el0 = !self.sp_sel || self.el == 0;
         let spsr = pack_pstate(self);
         let el = target as usize;
+        if self.trace_exceptions {
+            crate::diag::trace(format_args!(
+                "cpu{} {kind:?} el{}->el{target} elr={elr:#x} esr={:#x} far={:#x}",
+                self.config.affinity,
+                self.el,
+                esr.unwrap_or(0),
+                far.unwrap_or(0)
+            ));
+        }
         self.elr[el] = elr;
         self.spsr[el] = spsr;
         if let Some(esr) = esr {
@@ -669,6 +821,8 @@ impl Aarch64 {
     }
 
     pub(crate) fn eret(&mut self) -> Result<(), Trap> {
+        self.effects += 1;
+        self.poll_due = true;
         if self.el == 0 {
             self.undefined_count += 1;
             return Err(Trap::undefined());
@@ -703,11 +857,35 @@ impl Aarch64 {
         self.tco = spsr & (1 << 26) != 0;
         self.daif = ((spsr >> 6) & 0xF) as u8;
         self.pc = elr;
+        if self.trace_waits {
+            crate::diag::call_returned(elr, self.sp());
+        }
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn fetch(&mut self, bus: &mut Bus, addr: u64) -> Result<u32, Trap> {
-        let translated = self.translate(bus, addr, Access::Exec, self.el)?;
+        let el = self.el;
+        if let Some(word) = self
+            .fast
+            .read(self.tlb.generation, bus, addr, el, fast::Kind::Exec, 4)
+        {
+            return Ok(word as u32);
+        }
+        self.fetch_slow(bus, addr)
+    }
+
+    #[inline(never)]
+    fn fetch_slow(&mut self, bus: &mut Bus, addr: u64) -> Result<u32, Trap> {
+        let el = self.el;
+        let translated = self.translate(bus, addr, Access::Exec, el)?;
+        if !self.no_tlb
+            && let Some(word) =
+                self.fast
+                    .fill_read(bus, addr, el, fast::Kind::Exec, translated.paddr, 4)
+        {
+            return Ok(word as u32);
+        }
         Ok(bus.read_u32(translated.paddr)?)
     }
 
@@ -767,6 +945,7 @@ impl Aarch64 {
         Ok(())
     }
 
+    #[inline(always)]
     pub(crate) fn read_mem(
         &mut self,
         bus: &mut Bus,
@@ -774,6 +953,25 @@ impl Aarch64 {
         size: AccessSize,
         el: u8,
     ) -> Result<u64, Trap> {
+        let total = size.bytes();
+        if let Some(value) =
+            self.fast
+                .read(self.tlb.generation, bus, addr, el, fast::Kind::Read, total)
+        {
+            return Ok(value);
+        }
+        self.read_mem_slow(bus, addr, size, el)
+    }
+
+    #[inline(never)]
+    fn read_mem_slow(
+        &mut self,
+        bus: &mut Bus,
+        addr: u64,
+        size: AccessSize,
+        el: u8,
+    ) -> Result<u64, Trap> {
+        self.effects += 1;
         if addr >> 63 == 1 && self.trace_neg {
             crate::diag::trace(format_args!(
                 "read {addr:#x} size={size:?} at pc={:#x} x19={:#x} x20={:#x} x21={:#x} x22={:#x} x23={:#x} x28={:#x}",
@@ -781,6 +979,15 @@ impl Aarch64 {
             ));
         }
         let total = size.bytes();
+        if (addr & 0xFFF) as usize + total <= 0x1000 && !self.no_tlb {
+            let translated = self.translate(bus, addr, Access::Read, el)?;
+            if let Some(value) =
+                self.fast
+                    .fill_read(bus, addr, el, fast::Kind::Read, translated.paddr, total)
+            {
+                return Ok(value);
+            }
+        }
         let mut value = 0u64;
         let mut done = 0usize;
         while done < total {
@@ -804,9 +1011,11 @@ impl Aarch64 {
             value |= piece << (8 * done);
             done += chunk;
         }
+        self.note_irq_news(bus);
         Ok(value)
     }
 
+    #[inline(always)]
     pub(crate) fn write_mem(
         &mut self,
         bus: &mut Bus,
@@ -815,7 +1024,36 @@ impl Aarch64 {
         value: u64,
         el: u8,
     ) -> Result<(), Trap> {
+        self.effects += 1;
         let total = size.bytes();
+        if self
+            .fast
+            .write(self.tlb.generation, bus, addr, el, total, value)
+        {
+            return Ok(());
+        }
+        self.write_mem_slow(bus, addr, size, value, el)
+    }
+
+    #[inline(never)]
+    fn write_mem_slow(
+        &mut self,
+        bus: &mut Bus,
+        addr: u64,
+        size: AccessSize,
+        value: u64,
+        el: u8,
+    ) -> Result<(), Trap> {
+        let total = size.bytes();
+        if (addr & 0xFFF) as usize + total <= 0x1000 && !self.no_tlb {
+            let translated = self.translate(bus, addr, Access::Write, el)?;
+            if self
+                .fast
+                .fill_write(bus, addr, el, translated.paddr, total, value)
+            {
+                return Ok(());
+            }
+        }
         let mut done = 0usize;
         while done < total {
             let cur = addr.wrapping_add(done as u64);
@@ -841,7 +1079,16 @@ impl Aarch64 {
             }
             done += chunk;
         }
+        self.note_irq_news(bus);
         Ok(())
+    }
+
+    /// Asks for an interrupt poll if a device access may have changed the
+    /// answer.
+    fn note_irq_news(&mut self, bus: &mut Bus) {
+        if bus.take_irq_news() {
+            self.poll_due = true;
+        }
     }
 
     /// Zeroes the block the address points into, as DC ZVA does.
@@ -870,6 +1117,113 @@ impl Aarch64 {
             offset += 1;
         }
         Ok(())
+    }
+
+    /// Reads a NUL-terminated string through the MMU, for diagnostics.
+    fn read_c_string(&mut self, bus: &mut Bus, addr: u64) -> String {
+        let mut bytes = Vec::new();
+        let el = self.el;
+        for offset in 0..512u64 {
+            match self.read_mem(bus, addr.wrapping_add(offset), AccessSize::Byte, el) {
+                Ok(0) | Err(_) => break,
+                Ok(byte) => bytes.push(byte as u8),
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Words on the stack that point into code: a rough backtrace for
+    /// firmware built without frame pointers.
+    fn stack_backtrace(&mut self, bus: &mut Bus) -> String {
+        let el = self.el;
+        let sp = self.sp();
+        let mut out = String::new();
+        let mut found = 0;
+        for slot in 0..512u64 {
+            let Ok(value) = self.read_mem(bus, sp.wrapping_add(slot * 8), AccessSize::Double, el)
+            else {
+                break;
+            };
+            let code = (0x1_0f92_6000..0x1_0fae_8000).contains(&value)
+                || (0x1_1c33_6000..0x1_1e60_0000).contains(&value);
+            if code && value & 3 == 0 {
+                out.push_str(&format!(" {value:#x}"));
+                found += 1;
+                if found == 24 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Formats a printf call from x0 (format) and x1.. (arguments).
+    fn trace_printf(&mut self, bus: &mut Bus, format_reg: usize) {
+        let format = self.read_c_string(bus, self.x[format_reg.min(7)]);
+        let mut out = String::new();
+        let mut arg = format_reg.min(7) + 1;
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            let mut spec = String::new();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if next.is_ascii_alphabetic() && !matches!(next, 'l' | 'h' | 'z' | 'j' | 't') {
+                    spec.push(next);
+                    break;
+                }
+                if next == '%' && spec.is_empty() {
+                    spec.push('%');
+                    break;
+                }
+                spec.push(next);
+            }
+            let conv = spec.chars().last().unwrap_or('%');
+            if conv == '%' {
+                out.push('%');
+                continue;
+            }
+            let value = if arg < 8 { self.x[arg] } else { 0 };
+            arg += 1;
+            let long = spec.contains('l');
+            match conv {
+                's' => {
+                    let text = self.read_c_string(bus, value);
+                    out.push_str(&text);
+                }
+                'd' | 'i' => {
+                    let v = if long {
+                        value as i64
+                    } else {
+                        i64::from(value as i32)
+                    };
+                    out.push_str(&v.to_string());
+                }
+                'u' => {
+                    let v = if long { value } else { u64::from(value as u32) };
+                    out.push_str(&v.to_string());
+                }
+                'x' | 'X' | 'p' => {
+                    let v = if long || conv == 'p' {
+                        value
+                    } else {
+                        u64::from(value as u32)
+                    };
+                    out.push_str(&format!("{v:x}"));
+                }
+                'c' => out.push(char::from(value as u8)),
+                _ => out.push_str(&format!("<%{spec}>")),
+            }
+        }
+        crate::diag::trace(format_args!(
+            "[cpu{} printf lr={:#x}] {}",
+            self.config.affinity,
+            self.x[30],
+            out.trim_end()
+        ));
     }
 
     fn handle(&mut self, bus: &mut Bus, trap: Trap, insn_pc: u64) -> Result<Cycles, CpuFault> {
@@ -916,14 +1270,41 @@ impl Aarch64 {
                     }
                     crate::diag::trace(format_args!("    stack: {stack}"));
                 }
-                let target = self.sync_target();
-                let from_lower = target > self.el;
+                let mut target = self.sync_target();
                 let mut esr = esr;
                 let ec = esr >> 26;
+                // SVC, HVC and SMC return to the instruction after them, and
+                // HVC and SMC go to EL2 and EL3.
+                if ec == 0x15 && self.trace_waits {
+                    let stack = self.stack_backtrace(bus);
+                    crate::diag::call_entered(crate::diag::PendingCall {
+                        core: self.config.affinity,
+                        function: self.x[16],
+                        args: [self.x[0], self.x[1], self.x[2], self.x[3], self.x[4]],
+                        lr: self.x[30],
+                        return_pc: insn_pc.wrapping_add(4),
+                        sp: self.sp(),
+                        at: self.now,
+                        stack,
+                    });
+                }
+                let elr = match ec {
+                    0x15 => insn_pc.wrapping_add(4),
+                    0x16 => {
+                        target = target.max(2);
+                        insn_pc.wrapping_add(4)
+                    }
+                    0x17 => {
+                        target = 3;
+                        insn_pc.wrapping_add(4)
+                    }
+                    _ => insn_pc,
+                };
+                let from_lower = target > self.el;
                 if from_lower && (ec == 0x21 || ec == 0x25) {
                     esr &= !(1 << 26);
                 }
-                self.take_exception(ExceptionKind::Sync, target, insn_pc, Some(esr), far);
+                self.take_exception(ExceptionKind::Sync, target, elr, Some(esr), far);
                 Ok(1)
             }
             Trap::Halt(reason) => Err(CpuFault::Shutdown { reason }),
@@ -945,20 +1326,25 @@ impl Cpu for Aarch64 {
 
     fn step(&mut self, bus: &mut Bus, now: Cycles) -> Result<Cycles, CpuFault> {
         self.now = now;
-        self.update_timers(bus);
-        if self.poll_counter == 0 {
+        bus.set_now(now);
+        if now >= self.timer_check_at {
+            self.update_timers(bus);
+        }
+        if self.poll_due {
+            self.poll_due = false;
             self.poll_interrupts(bus);
-            self.poll_counter = POLL_INTERVAL;
-        } else {
-            self.poll_counter -= 1;
         }
         if self.wfi {
             self.poll_interrupts(bus);
             if !(self.irq_pending || self.fiq_pending) {
-                let jump = self.next_timer_cycles().unwrap_or(1024).max(1);
+                let jump = self.next_timer_cycles().unwrap_or(WFI_SLEEP).max(1);
                 return Ok(jump);
             }
             self.wfi = false;
+        }
+        if self.wfe {
+            self.wfe = false;
+            return Ok(WFE_SLEEP);
         }
         if self.take_pending_interrupt() {
             return Ok(1);
@@ -981,12 +1367,34 @@ impl Cpu for Aarch64 {
         };
         self.record(insn_pc, insn);
         self.instructions += 1;
-        if self.trace_pc == Some(insn_pc) {
+        bus.set_pc(insn_pc);
+        if !self.printf_hooks.is_empty()
+            && let Some(&(_, reg)) = self.printf_hooks.iter().find(|(pc, _)| *pc == insn_pc)
+        {
+            self.trace_printf(bus, reg);
+        }
+        for &(pc, address, value) in &self.pokes {
+            if pc == insn_pc {
+                let _ = bus.write_u16(address, value);
+            }
+        }
+        if !self.trace_pc.is_empty()
+            && self.trace_pc.contains(&insn_pc)
+            && self.trace_x0.is_none_or(|x0| self.x[0] == x0)
+        {
             let mut line = String::new();
             for (index, value) in self.x.iter().enumerate() {
                 line.push_str(&format!("x{index}={value:#x} "));
             }
-            crate::diag::trace(format_args!("at {insn_pc:#x}: {line} sp={:#x}", self.sp()));
+            crate::diag::trace(format_args!(
+                "cpu{} at {insn_pc:#x}: {line} sp={:#x}",
+                self.config.affinity,
+                self.sp()
+            ));
+            if std::env::var_os("NOVEM_TRACE_STACK").is_some() {
+                let trace = self.stack_backtrace(bus);
+                crate::diag::trace(format_args!("  stack:{trace}"));
+            }
             if let Some(addr) = self.trace_mem {
                 let mut bytes = String::new();
                 for offset in 0..8u64 {
@@ -1003,6 +1411,124 @@ impl Cpu for Aarch64 {
         }
     }
 
+    fn run_for(
+        &mut self,
+        bus: &mut Bus,
+        start: Cycles,
+        budget: Cycles,
+    ) -> Result<(Cycles, u32), CpuFault> {
+        // The trait's loop, with a short path for the common instruction:
+        // no timer due, no interrupt poll, no pending interrupt, no sleep
+        // and no diagnostic hooks. Everything else goes through `step`.
+        let hooks = !self.printf_hooks.is_empty()
+            || !self.pokes.is_empty()
+            || !self.trace_pc.is_empty()
+            || self.trace_zero;
+        let jit = self.jit_wanted
+            && !hooks
+            && !self.no_tlb
+            && !self.watch
+            && !self.trace_sp
+            && !self.trace_neg;
+        if jit && self.jit.is_none() {
+            self.jit = jit::Jit::new(0x8000_0000 | self.config.affinity).map(Box::new);
+            if self.jit.is_none() {
+                self.jit_wanted = false;
+            }
+        }
+        let mut used: Cycles = 0;
+        let mut steps = 0u32;
+        let mut block_start = true;
+        // Other cores and devices ran since the last slice, so memory and
+        // interrupts may have changed.
+        self.spin.reset();
+        self.poll_due = true;
+        while used < budget {
+            let now = start + used;
+            if hooks
+                || self.poll_due
+                || now >= self.timer_check_at
+                || self.wfi
+                || self.wfe
+                || self.interrupt_deliverable()
+            {
+                let cost = <Self as Cpu>::step(self, bus, now)?.max(1);
+                // Nothing in this slice can wake a core that sleeps without
+                // a timer, so it sleeps to the end of the slice.
+                used += if self.wfi {
+                    cost.min(budget.saturating_sub(used).max(1))
+                } else {
+                    cost
+                };
+                steps += 1;
+                block_start = true;
+                continue;
+            }
+            // Blocks start where control arrives from elsewhere, not in the
+            // middle of code the interpreter is walking through.
+            let mut refused_here = false;
+            if jit && block_start {
+                let limit = (budget - used).min(self.timer_check_at - now);
+                match self.run_block(bus, now, limit) {
+                    jit::Exit::Done { count, last_pc } => {
+                        self.instructions += count;
+                        used += count;
+                        steps += count as u32;
+                        if self.pc <= last_pc && !self.no_spin_skip {
+                            used += self.skip_spin(start + used, budget - used.min(budget));
+                        }
+                        block_start = true;
+                        continue;
+                    }
+                    jit::Exit::Trap { count, pc, trap } => {
+                        // The faulting instruction counts, as in the
+                        // interpreter.
+                        self.instructions += count + 1;
+                        used += count;
+                        steps += count as u32 + 1;
+                        self.now = start + used;
+                        bus.set_now(self.now);
+                        self.pc = pc.wrapping_add(4);
+                        used += self.handle(bus, trap, pc)?.max(1);
+                        block_start = true;
+                        continue;
+                    }
+                    jit::Exit::Interpret { next_too } => {
+                        refused_here = next_too;
+                    }
+                }
+            }
+            self.now = now;
+            bus.set_now(now);
+            let insn_pc = self.pc;
+            let insn = match self.fetch(bus, insn_pc) {
+                Ok(word) => word,
+                Err(trap) => {
+                    used += self.handle(bus, trap, insn_pc)?.max(1);
+                    steps += 1;
+                    block_start = true;
+                    continue;
+                }
+            };
+            self.record(insn_pc, insn);
+            self.instructions += 1;
+            bus.set_pc(insn_pc);
+            self.pc = insn_pc.wrapping_add(4);
+            if let Err(trap) = self.execute(bus, insn, insn_pc) {
+                used += self.handle(bus, trap, insn_pc)?.max(1);
+                block_start = true;
+            } else {
+                used += 1;
+                if self.pc <= insn_pc && !self.no_spin_skip {
+                    used += self.skip_spin(start + used, budget - used.min(budget));
+                }
+                block_start = refused_here || self.pc != insn_pc.wrapping_add(4);
+            }
+            steps += 1;
+        }
+        Ok((used, steps))
+    }
+
     fn pc(&self) -> u64 {
         self.pc
     }
@@ -1013,16 +1539,65 @@ impl Cpu for Aarch64 {
             1 => self.fiq_line = asserted,
             _ => {}
         }
+        self.poll_due = true;
     }
 
     fn instructions(&self) -> u64 {
         self.instructions
     }
 
+    fn end_slice(&mut self) {
+        self.exclusive = None;
+    }
+
+    fn debug_translate(&mut self, bus: &mut Bus, vaddr: u64) -> Option<u64> {
+        let saved = self.trace_walk;
+        self.trace_walk = Some(vaddr);
+        self.tlb.invalidate_all();
+        let result = self.translate(bus, vaddr, Access::Read, self.el).ok();
+        self.trace_walk = saved;
+        result.map(|t| t.paddr)
+    }
+
+    fn state_hash(&self) -> u64 {
+        let mut hash = self.pc;
+        let mix =
+            |hash: u64, value: u64| (hash ^ value).wrapping_mul(0x100_0000_01B3).rotate_left(5);
+        for value in self.x.iter().chain(self.sp.iter()) {
+            hash = mix(hash, *value);
+        }
+        mix(
+            hash,
+            u64::from(self.n)
+                | u64::from(self.z) << 1
+                | u64::from(self.c) << 2
+                | u64::from(self.v) << 3,
+        )
+    }
+
+    fn is_secure(&self) -> bool {
+        self.el == 3 || self.scr & 1 == 0
+    }
+
+    fn is_waiting(&self) -> bool {
+        self.wfi && !self.irq_pending && !self.fiq_pending
+    }
+
+    fn wake_at(&self) -> Option<Cycles> {
+        self.next_timer_cycles()
+            .map(|cycles| self.now.saturating_add(cycles))
+    }
+
+    fn start_at(&mut self, _bus: &mut Bus, entry: u64, el: u8) {
+        self.reset_state();
+        self.set_exception_level(el);
+        self.pc = entry;
+    }
+
     fn describe(&self) -> String {
         let mut out = format!(
-            "armv8-a el={} pc={:#x} instructions={} undefined={}\n",
-            self.el, self.pc, self.instructions, self.undefined_count
+            "armv8-a cpu{} el={} pc={:#x} instructions={} undefined={}\n",
+            self.config.affinity, self.el, self.pc, self.instructions, self.undefined_count
         );
         for (index, value) in self.x.iter().enumerate() {
             out.push_str(&format!("x{index:<2}={value:#018x} "));

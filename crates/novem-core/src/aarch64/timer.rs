@@ -52,6 +52,7 @@ impl Aarch64 {
     }
 
     pub(crate) fn timer_write_ctl(&mut self, kind: usize, value: u64) {
+        self.timer_check_at = 0;
         let timer = &mut self.timers[kind];
         timer.enabled = value & 1 != 0;
         timer.masked = value & 2 != 0;
@@ -67,6 +68,7 @@ impl Aarch64 {
     }
 
     pub(crate) fn timer_write_tval(&mut self, kind: usize, value: u64) {
+        self.timer_check_at = 0;
         let now = self.timer_counter(kind);
         let delta = i64::from(value as u32 as i32);
         self.timers[kind].deadline = now.wrapping_add(delta as u64);
@@ -83,6 +85,7 @@ impl Aarch64 {
     }
 
     pub(crate) fn timer_write_cval(&mut self, kind: usize, value: u64) {
+        self.timer_check_at = 0;
         self.timers[kind].deadline = value;
         if self.trace_timer {
             crate::diag::trace(format_args!(

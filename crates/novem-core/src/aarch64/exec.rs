@@ -20,7 +20,7 @@ fn bits(value: u64, bits: u32) -> u64 {
     }
 }
 
-fn sign_extend(value: u64, width: u32) -> u64 {
+pub(super) fn sign_extend(value: u64, width: u32) -> u64 {
     if width >= 64 {
         return value;
     }
@@ -125,7 +125,7 @@ fn rev16(value: u64, width: u32) -> u64 {
     bits(out, width)
 }
 
-fn decode_bit_masks(n: u32, imms: u32, immr: u32) -> Option<(u64, u64)> {
+pub(super) fn decode_bit_masks(n: u32, imms: u32, immr: u32) -> Option<(u64, u64)> {
     // The element size comes from the highest set bit of N:NOT(imms).
     let selector = (n << 6) | (!imms & 0x3F);
     if selector == 0 {
@@ -159,7 +159,7 @@ impl Aarch64 {
             0b1010 | 0b1011 => self.branch_system(bus, insn, pc),
             0b0100 | 0b0110 | 0b1100 | 0b1110 => self.load_store(bus, insn, pc),
             0b0101 | 0b1101 => self.data_processing_reg(bus, insn, pc),
-            0b0111 | 0b1111 => Err(Trap::unimplemented(pc, insn, "SIMD/FP instruction")),
+            0b0111 | 0b1111 => self.simd_fp(bus, insn, pc),
             0b0010 => Err(Trap::unimplemented(pc, insn, "SVE instruction")),
             _ => {
                 self.undefined_count += 1;
@@ -427,8 +427,10 @@ impl Aarch64 {
                 Ok(())
             }
             0b0001 => {
+                // BLR X30 branches to the old link register.
+                let target = self.rd(rn);
                 self.wr(30, pc.wrapping_add(4));
-                self.pc = self.rd(rn);
+                self.pc = target;
                 Ok(())
             }
             0b0010 => {
@@ -448,8 +450,15 @@ impl Aarch64 {
             (0b000, 0b00001) => {
                 if self.trace_svc {
                     crate::diag::trace(format_args!(
-                        "svc {:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} x4={:#x} x5={:#x}",
-                        self.x[8], self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5]
+                        "cpu{} svc #{imm16:#x} at {pc:#x} x16={:#x} lr={:#x} x0={:#x} x1={:#x} x2={:#x} x3={:#x} t={}",
+                        self.config.affinity,
+                        self.x[16],
+                        self.x[30],
+                        self.x[0],
+                        self.x[1],
+                        self.x[2],
+                        self.x[3],
+                        self.now
                     ));
                 }
                 Err(Trap::Sync {
@@ -513,9 +522,17 @@ impl Aarch64 {
                 }
                 match crn {
                     2 if op1 == 3 => match (crm, op2) {
-                        (0, 0) | (0, 1) | (0, 2) | (0, 4) | (0, 5) | (0, 6) => Ok(()),
+                        (0, 2) => {
+                            self.wfe = true;
+                            self.effects += 1;
+                            self.poll_due = true;
+                            Ok(())
+                        }
+                        (0, 0) | (0, 1) | (0, 4) | (0, 5) | (0, 6) => Ok(()),
                         (0, 3) => {
                             self.wfi = true;
+                            self.effects += 1;
+                            self.poll_due = true;
                             Ok(())
                         }
                         (2, 0) | (2, 1) | (2, 2) | (2, 4) => Ok(()),
@@ -581,6 +598,7 @@ impl Aarch64 {
             }
             1 => match crn {
                 8 => {
+                    self.effects += 1;
                     let value = self.rd(rt);
                     if self.trace_tlbi {
                         crate::diag::trace(format_args!(
@@ -623,6 +641,9 @@ impl Aarch64 {
     }
 
     fn load_store(&mut self, bus: &mut Bus, insn: u32, pc: u64) -> Result<(), Trap> {
+        if insn >> 31 == 0 && (insn >> 24) & 0x3E == 0b001100 {
+            return self.simd_structure(bus, insn, pc);
+        }
         if (insn >> 24) & 0x3F == 0b001000 {
             return self.load_store_exclusive(bus, insn, pc);
         }
@@ -1194,7 +1215,10 @@ impl Aarch64 {
             0b000011 => {
                 let sa = sign_extend(a, width) as i64;
                 let sb = sign_extend(b, width) as i64;
-                bits(sa.checked_div(sb).unwrap_or(0) as u64, width)
+                // Division by zero gives zero; the most negative value
+                // divided by -1 wraps.
+                let quotient = if sb == 0 { 0 } else { sa.wrapping_div(sb) };
+                bits(quotient as u64, width)
             }
             0b001000 => bits(a << (b % u64::from(width)), width),
             0b001001 => a >> (b % u64::from(width)),
