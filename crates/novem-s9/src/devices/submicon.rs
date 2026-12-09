@@ -31,6 +31,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use novem_core::Cycles;
+
 use super::uart::SerialPeer;
 use crate::controls::{Button, InputState, ModeDial};
 
@@ -52,9 +54,11 @@ fn answer_len(command: u8, param: u8) -> usize {
 /// Ladder levels, on the 12-bit scale. Released buttons pull the line up.
 const LADDER: [u16; 5] = [0x000, 0x2E2, 0x688, 0x9A0, 0xC9A];
 const RELEASED: u16 = 0xFFF;
-/// 8.0 V on the two-cell battery, before the handler's scaling.
-const BATTERY_2: u16 = 3200;
-const BATTERY_3: u16 = 2952;
+/// Events the 0x56 poll reports. The application's poll handler
+/// (0x11CC784A0) reads the input port with 0x15 on bit 0 and the clock
+/// with 0x44 on bit 2; bits 1, 3 and 4 go back with a 0x57 command.
+const EVENT_PORT: u8 = 1 << 0;
+const EVENT_CLOCK: u8 = 1 << 2;
 /// MENU/SET on the input port.
 const PORT_MENU_SET: u32 = 1 << 12;
 /// The application reads the port as active low.
@@ -69,6 +73,64 @@ pub struct ClockTime {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
+}
+
+impl ClockTime {
+    /// Seconds since 2000-01-01 00:00:00.
+    pub fn seconds(self) -> i64 {
+        let days = days_from_civil(i64::from(self.year), self.month, self.day)
+            - days_from_civil(2000, 1, 1);
+        days * 86_400
+            + i64::from(self.hour) * 3600
+            + i64::from(self.minute) * 60
+            + i64::from(self.second)
+    }
+
+    /// The time `seconds` after 2000-01-01 00:00:00.
+    pub fn from_seconds(seconds: i64) -> Self {
+        let days = seconds.div_euclid(86_400) + days_from_civil(2000, 1, 1);
+        let rest = seconds.rem_euclid(86_400);
+        let (year, month, day) = civil_from_days(days);
+        Self {
+            year: year.clamp(0, i64::from(u16::MAX)) as u16,
+            month,
+            day,
+            hour: (rest / 3600) as u8,
+            minute: (rest / 60 % 60) as u8,
+            second: (rest % 60) as u8,
+        }
+    }
+
+    pub fn plus_seconds(self, seconds: i64) -> Self {
+        Self::from_seconds(self.seconds() + seconds)
+    }
+}
+
+/// Days since 1970-01-01 of a Gregorian date, after Howard Hinnant's
+/// `days_from_civil`.
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let (month, day) = (i64::from(month), i64::from(day));
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The Gregorian date `days` after 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u8, u8) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
 }
 
 impl Default for ClockTime {
@@ -92,7 +154,12 @@ pub struct PanelLines {
     pub adc: [u16; 16],
     /// Events waiting for the next 0x56 poll.
     pub events: u8,
+    /// The controller's real-time clock, and the machine cycle its last
+    /// whole second started at.
     pub clock: ClockTime,
+    pub clock_mark: Cycles,
+    /// Machine time when the lines were last brought up to date.
+    pub now: Cycles,
 }
 
 impl Default for PanelLines {
@@ -100,17 +167,30 @@ impl Default for PanelLines {
         let mut lines = Self {
             port: PORT_IDLE,
             adc: [RELEASED; 16],
-            events: 1,
+            events: EVENT_PORT,
             clock: ClockTime::default(),
+            clock_mark: 0,
+            now: 0,
         };
-        lines.adc[2] = BATTERY_2;
-        lines.adc[3] = BATTERY_3;
         lines.apply(&InputState::default());
         lines
     }
 }
 
 impl PanelLines {
+    /// Moves the clock on to machine time `now`, at `hz` cycles a second.
+    /// Each new second raises the clock event, which is the only time the
+    /// application reads the clock after boot (0x11CC79110, 0x11CC9A4C0).
+    pub fn tick(&mut self, now: Cycles, hz: u64) {
+        self.now = now;
+        let seconds = now.saturating_sub(self.clock_mark) / hz.max(1);
+        if seconds > 0 {
+            self.clock = self.clock.plus_seconds(seconds as i64);
+            self.clock_mark += seconds * hz;
+            self.events |= EVENT_CLOCK;
+        }
+    }
+
     /// Sets the pins from the body's controls. A change on the input port
     /// raises the event that makes the application read it again.
     pub fn apply(&mut self, input: &InputState) {
@@ -119,7 +199,7 @@ impl PanelLines {
             port &= !PORT_MENU_SET;
         }
         if port != self.port {
-            self.events |= 1;
+            self.events |= EVENT_PORT;
         }
         self.port = port;
         let ladder = |buttons: &[(Button, usize)]| {
@@ -154,6 +234,8 @@ impl PanelLines {
         };
         self.adc[5] = five.map_or(RELEASED, |step| LADDER[step]);
         self.adc[7] = seven.map_or(RELEASED, |step| LADDER[step]);
+        let battery = super::power::battery_centivolts(input.battery);
+        (self.adc[2], self.adc[3]) = super::power::controller_battery_inputs(battery);
     }
 }
 
@@ -209,6 +291,7 @@ impl SystemController {
                 answer[6] = clock.year.saturating_sub(2000) as u8;
             }
             0x43 => {
+                lines.clock_mark = lines.now;
                 lines.clock = ClockTime {
                     hour: frame[1],
                     minute: frame[2],
@@ -337,6 +420,68 @@ mod tests {
         let events = send(&mut syscon, [0x56, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(events[1] & 1, 1);
         assert_eq!(send(&mut syscon, [0x56, 0, 0, 0, 0, 0, 0, 0])[1], 0);
+    }
+
+    #[test]
+    fn the_clock_runs_and_can_be_set() {
+        let lines: SharedPanelLines = Arc::default();
+        let mut syscon = SystemController::new(lines.clone());
+        let hz = 1000;
+        lines.lock().unwrap().clock = ClockTime {
+            year: 2024,
+            month: 2,
+            day: 28,
+            hour: 23,
+            minute: 59,
+            second: 30,
+        };
+        lines.lock().unwrap().tick(29_400, hz);
+        assert_eq!(
+            send(&mut syscon, [0x44, 0, 0, 0, 0, 0, 0, 0]),
+            [0x44, 23, 59, 59, 28, 2, 24, 0]
+        );
+        lines.lock().unwrap().tick(31_000, hz);
+        assert_eq!(send(&mut syscon, [0x56, 0, 0, 0, 0, 0, 0, 0])[1] & 4, 4);
+        assert_eq!(
+            send(&mut syscon, [0x44, 0, 0, 0, 0, 0, 0, 0]),
+            [0x44, 0, 0, 1, 29, 2, 24, 0],
+            "leap day"
+        );
+        send(&mut syscon, [0x43, 6, 30, 0, 1, 1, 25, 0]);
+        lines.lock().unwrap().tick(32_999, hz);
+        assert_eq!(
+            send(&mut syscon, [0x44, 0, 0, 0, 0, 0, 0, 0]),
+            [0x44, 6, 30, 1, 1, 1, 25, 0]
+        );
+    }
+
+    #[test]
+    fn calendar_arithmetic_matches_known_dates() {
+        let time = ClockTime {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 23,
+            minute: 59,
+            second: 59,
+        };
+        let next = time.plus_seconds(1);
+        assert_eq!(
+            (next.year, next.month, next.day, next.hour),
+            (2027, 1, 1, 0)
+        );
+        assert_eq!(ClockTime::from_seconds(time.seconds()), time);
+        assert_eq!(
+            ClockTime::from_seconds(0),
+            ClockTime {
+                year: 2000,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0
+            }
+        );
     }
 
     #[test]

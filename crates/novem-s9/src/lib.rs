@@ -15,6 +15,6 @@ pub mod spec;
 
 pub use boot::{BootEntry, BootError, BootOptions, LoadedImage};
 pub use controls::{Button, Dial, InputEvent, InputState, ModeDial, ShutterStage};
-pub use devices::{Gic, SharedSink, UartSink, UsioUart};
+pub use devices::{ClockTime, Gic, SharedSink, UartSink, UsioUart};
 pub use machine::{Machine, MachineConfig, RunState, Status};
 pub use monitor::{Facing, Monitor};

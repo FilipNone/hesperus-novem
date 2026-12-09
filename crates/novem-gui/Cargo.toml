@@ -17,6 +17,7 @@ path = "src/main.rs"
 clap.workspace = true
 eframe.workspace = true
 image.workspace = true
+jiff.workspace = true
 novem-core.workspace = true
 novem-firmware.workspace = true
 novem-s9.workspace = true

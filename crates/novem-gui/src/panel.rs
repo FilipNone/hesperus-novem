@@ -73,6 +73,8 @@ pub enum Ask {
     OpenCard,
     ChooseCard,
     RemoveFromCard(String),
+    /// Put in a battery with this much charge.
+    Battery(u8),
 }
 
 /// Draws the panel and returns what was clicked.
@@ -132,6 +134,25 @@ pub fn show(ui: &mut Ui, view: View<'_>) -> Vec<Ask> {
                 "PC",
                 value(status.pc.map_or("—".to_owned(), |pc| format!("{pc:#010x}"))),
             );
+            let clock = status.clock;
+            row(
+                ui,
+                "Clock",
+                value(format!(
+                    "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    clock.year, clock.month, clock.day, clock.hour, clock.minute, clock.second
+                )),
+            );
+            ui.label(RichText::new("Battery").weak());
+            let mut percent = input.battery;
+            if ui
+                .add(egui::Slider::new(&mut percent, 0..=100).suffix(" %"))
+                .on_hover_text("Charge of the battery in the camera")
+                .changed()
+            {
+                asks.push(Ask::Battery(percent));
+            }
+            ui.end_row();
             row(ui, "Regions", value(status.regions.len().to_string()));
             row(ui, "Unmapped", value(status.unmapped_accesses.to_string()));
             let body = if photos.is_some() {
@@ -458,6 +479,7 @@ fn describe(event: InputEvent) -> String {
         InputEvent::Touch { x, y } => ("touch", format!("{x}, {y}")),
         InputEvent::TouchRelease => ("touch", "up".to_owned()),
         InputEvent::Monitor(m) => ("monitor", monitor(m)),
+        InputEvent::Battery(percent) => ("battery", format!("{percent} %")),
     };
     format!("{verb:<8}{arg}")
 }

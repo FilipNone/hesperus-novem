@@ -13,11 +13,12 @@ use novem_core::{
 use crate::boot::{self, BootError, BootOptions, LOADER2_LOAD, LoadedImage};
 use crate::controls::{Button, InputEvent, InputState, ShutterStage};
 use crate::devices::{
-    Apu, ApuWindow, CoreControl, DisplayController, DmaWindow, Gic, GpioBlock, I2cController,
-    NandController, NandDmaWindow, PanelLines, PinInputs, PmcAdc, Pro, RegisterFile, ReloadTimers,
-    Requester, ResetController, Rule, SambaZ, SharedCoreControl, SharedPanelLines, SharedPinInputs,
-    SharedSink, SharedTouchLink, SpiController, SpiSlave, SystemController, SystemCounter,
-    TouchPanel, UartSink, UsioUart, requester_value,
+    Apu, ApuWindow, ClockTime, CoreControl, DisplayController, DmaWindow, Gic, GpioBlock,
+    I2cController, NandController, NandDmaWindow, PanelLines, PinInputs, PmcAdc, PowerIc, Pro,
+    RegisterFile, ReloadTimers, Requester, ResetController, Rule, SambaZ, SharedBattery,
+    SharedCoreControl, SharedPanelLines, SharedPinInputs, SharedSink, SharedTouchLink,
+    SpiController, SpiSlave, SystemController, SystemCounter, TouchPanel, UartSink, UsioUart,
+    requester_value,
 };
 use crate::ftl::NandArray;
 use crate::spec;
@@ -280,6 +281,8 @@ pub const FRONT_DIAL_A_PIN: u32 = 124;
 pub const FRONT_DIAL_B_PIN: u32 = 199;
 pub const FRONT_DIAL_A_EXIU_INPUT: u32 = 9;
 pub const FRONT_DIAL_B_EXIU_INPUT: u32 = 15;
+/// The power ICs loader1 and the application set up.
+pub const POWER_I2C_CHANNEL: usize = 1;
 /// The touch panel's controller: I2C channel 2, interrupt on pin 0.
 pub const TOUCH_I2C_CHANNEL: usize = 2;
 pub const TOUCH_INT_PIN: u32 = 0;
@@ -378,6 +381,8 @@ pub struct Status {
     pub pc: Option<u64>,
     pub regions: Vec<RegionInfo>,
     pub unmapped_accesses: usize,
+    /// What the camera's real-time clock reads.
+    pub clock: ClockTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -386,7 +391,7 @@ enum Event {
 }
 
 /// First bytes of a saved state; the last one is the format version.
-const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x01";
+const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x02";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedCore {
@@ -452,6 +457,8 @@ pub struct Machine {
     pins: SharedPinInputs,
     /// Touches the panel's controller hasn't reported yet.
     touch: SharedTouchLink,
+    /// The battery voltage the ADCs measure.
+    battery: SharedBattery,
     /// Pin levels to drive later, as (cycle, pin, high): dial detents.
     pin_changes: std::collections::VecDeque<(Cycles, u32, bool)>,
     /// How far the current run goes; idle skips stop there.
@@ -534,6 +541,7 @@ struct Wiring<'a> {
     panel: &'a SharedPanelLines,
     pins: &'a SharedPinInputs,
     touch: &'a SharedTouchLink,
+    battery: &'a SharedBattery,
     cpu_hz: u64,
 }
 
@@ -546,6 +554,7 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         panel,
         pins,
         touch,
+        battery,
         cpu_hz,
     } = wiring;
     bus.map_memory("dram", DRAM_BASE, Memory::sparse_ram(DRAM_SIZE as usize))
@@ -657,7 +666,12 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         "pmc-adc",
         PMC_ADC_BASE,
         PMC_ADC_LEN,
-        Box::new(PmcAdc::new("pmc-adc", lines.clone(), PMC_ADC_IRQ)),
+        Box::new(PmcAdc::new(
+            "pmc-adc",
+            lines.clone(),
+            PMC_ADC_IRQ,
+            battery.clone(),
+        )),
     )
     .expect("pmc-adc");
     // An unnamed block at 0x17170000 whose results the application reads
@@ -785,6 +799,14 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         let name = format!("i2c{channel}");
         let mut controller =
             I2cController::new(name.clone(), lines.clone(), I2C_FIRST_IRQ + channel as u32);
+        if channel == POWER_I2C_CHANNEL {
+            for address in crate::devices::power::POWER_IC_ADDRESSES {
+                controller = controller.with_slave(
+                    address,
+                    Box::new(PowerIc::new(format!("power-ic-{address:02x}"))),
+                );
+            }
+        }
         if channel == TOUCH_I2C_CHANNEL {
             controller = controller.with_slave(
                 crate::devices::touch::TOUCH_ADDRESS,
@@ -838,6 +860,7 @@ impl Machine {
         let panel: SharedPanelLines = Arc::new(Mutex::new(PanelLines::default()));
         let pins: SharedPinInputs = Arc::new(Mutex::new(PinInputs::default()));
         let touch = SharedTouchLink::default();
+        let battery = crate::devices::power::shared_battery(InputState::default().battery);
         map_hardware(
             &mut bus,
             Wiring {
@@ -848,6 +871,7 @@ impl Machine {
                 panel: &panel,
                 pins: &pins,
                 touch: &touch,
+                battery: &battery,
                 cpu_hz: config.cpu_hz,
             },
         );
@@ -867,6 +891,7 @@ impl Machine {
             panel,
             pins,
             touch,
+            battery,
             pin_changes: std::collections::VecDeque::new(),
             horizon: Cycles::MAX,
         }
@@ -1301,9 +1326,17 @@ impl Machine {
     /// booted the same way as the one that saved, so the same devices sit
     /// at the same addresses; the state then replaces everything they hold.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let (magic, version) = STATE_MAGIC.split_at(STATE_MAGIC.len() - 1);
         let body = bytes
-            .strip_prefix(STATE_MAGIC.as_slice())
+            .strip_prefix(magic)
             .ok_or_else(|| StateError::Format("not a Hesperus Novem state".into()))?;
+        let body = body.strip_prefix(version).ok_or_else(|| {
+            StateError::Mismatch(format!(
+                "saved in format {}, this build reads {}",
+                body.first().copied().unwrap_or(0),
+                version[0]
+            ))
+        })?;
         let saved: SavedMachine = novem_core::state::decode(body)?;
         if saved.cpu_hz != self.config.cpu_hz || saved.cores.len() != self.cores.len() {
             return Err(StateError::Mismatch(format!(
@@ -1325,6 +1358,7 @@ impl Machine {
         self.frames = saved.frames;
         self.halted = saved.halted;
         self.input = saved.input;
+        crate::devices::power::set_battery(&self.battery, self.input.battery);
         self.pin_changes = saved.pin_changes.into_iter().collect();
         let (levels, edges, dirty) = &saved.irq;
         self.lines.restore(levels, edges, *dirty);
@@ -1463,6 +1497,9 @@ impl Machine {
                 dial: crate::controls::Dial::Front,
                 detents,
             } => self.queue_front_dial(detents),
+            InputEvent::Battery(_) => {
+                crate::devices::power::set_battery(&self.battery, self.input.battery);
+            }
             InputEvent::Touch { .. } | InputEvent::TouchRelease => {
                 if let Ok(mut link) = self.touch.lock() {
                     match event {
@@ -1601,6 +1638,7 @@ impl Machine {
             pc: self.primary_pc(),
             regions: self.bus.regions(),
             unmapped_accesses: self.bus.unmapped_count(),
+            clock: self.clock(),
         }
     }
 
@@ -1638,23 +1676,39 @@ impl Machine {
     }
 
     fn drain_events(&mut self) {
-        while let Some((_, event)) = self.scheduler.pop_due() {
-            Self::handle(&mut self.scheduler, &mut self.frames, self.config, event);
+        while let Some((at, event)) = self.scheduler.pop_due() {
+            match event {
+                Event::VBlank => {
+                    self.frames += 1;
+                    self.scheduler
+                        .schedule_in(self.config.cpu_hz / FRAME_RATE, Event::VBlank);
+                    if let Ok(mut panel) = self.panel.lock() {
+                        panel.tick(at, self.config.cpu_hz);
+                    }
+                }
+            }
         }
     }
 
-    fn handle(
-        scheduler: &mut Scheduler<Event>,
-        frames: &mut u64,
-        config: MachineConfig,
-        event: Event,
-    ) {
-        match event {
-            Event::VBlank => {
-                *frames += 1;
-                scheduler.schedule_in(config.cpu_hz / FRAME_RATE, Event::VBlank);
-            }
+    /// Sets the sub-microcontroller's real-time clock, which keeps running
+    /// with machine time.
+    pub fn set_clock(&mut self, time: ClockTime) {
+        if let Ok(mut panel) = self.panel.lock() {
+            panel.clock = time;
+            panel.clock_mark = self.scheduler.now();
+            panel.now = self.scheduler.now();
         }
+    }
+
+    /// What the real-time clock reads now.
+    pub fn clock(&self) -> ClockTime {
+        self.panel
+            .lock()
+            .map(|mut panel| {
+                panel.tick(self.scheduler.now(), self.config.cpu_hz);
+                panel.clock
+            })
+            .unwrap_or_default()
     }
 
     /// Copies what DISP1 shows to the LCD: its graphics channels, composed
@@ -1825,6 +1879,30 @@ mod tests {
         assert_eq!(level(SHUTTER_HALF_PIN), Some(true));
         assert_eq!(level(VIDEO_REC_PIN), Some(true));
         assert_eq!(level(EXPOSURE_COMP_PIN), Some(true));
+    }
+
+    #[test]
+    fn the_battery_reaches_both_adcs_and_the_clock_runs() {
+        let mut machine = Machine::default();
+        machine.send(InputEvent::Battery(20));
+        assert_eq!(
+            machine.battery.load(std::sync::atomic::Ordering::Relaxed),
+            714
+        );
+        assert_eq!(machine.panel.lock().unwrap().adc[2], 714 * 4);
+
+        machine.set_clock(ClockTime {
+            year: 2026,
+            month: 3,
+            day: 1,
+            hour: 9,
+            minute: 0,
+            second: 0,
+        });
+        for _ in 0..=FRAME_RATE * 2 {
+            machine.run_frame().unwrap();
+        }
+        assert_eq!(machine.clock().second, 2);
     }
 
     #[test]

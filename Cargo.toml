@@ -30,6 +30,7 @@ crc32fast = "1.5.6"
 eframe = "0.38.0"
 hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+jiff = "1.1.1"
 pollster = "1.0.3"
 postcard = { version = "1.2.0", default-features = false, features = ["alloc"] }
 rfd = "0.18.0"

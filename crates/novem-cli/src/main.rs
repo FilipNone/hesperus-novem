@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use novem_firmware::{Format, entropy, isa, plf, upd, update};
 use novem_s9::install::FLASH_LEN as NEW_FLASH_LEN;
 use novem_s9::spec::{self, Confidence};
-use novem_s9::{BootOptions, InputEvent, Machine, RunState, private};
+use novem_s9::{BootOptions, ClockTime, InputEvent, Machine, RunState, private};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -87,8 +87,9 @@ enum Command {
         /// instruction count in decimal; separate several with commas.
         /// Events: `press:BUTTON`, `release:BUTTON`, `tap:BUTTON[:INSTRUCTIONS]`,
         /// `rotate:DIAL:DETENTS`, `mode:POSITION` (iA, P, A, S, M, CV, S&Q,
-        /// C1 to C3), `touch:X:Y` and `untouch` in LCD pixels, `lcd`, which
-        /// saves the LCD next to --lcd, and `save`.
+        /// C1 to C3), `touch:X:Y` and `untouch` in LCD pixels,
+        /// `battery:PERCENT`, `shutter:half|full|off`, `lcd`, which saves the
+        /// LCD next to --lcd, and `save`.
         /// Needs --instructions.
         #[arg(long)]
         input: Option<String>,
@@ -104,6 +105,11 @@ enum Command {
         /// --input saves it next to this path during the run.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// Start the camera's clock at this local time, as
+        /// `2026-01-01T12:00:00`, or `now`. Runs are repeatable only with
+        /// a fixed time, so the default is 2026-01-01 12:00.
+        #[arg(long)]
+        clock: Option<String>,
     },
 }
 
@@ -226,6 +232,7 @@ fn main() -> Result<()> {
             lcd,
             load_state,
             save_state,
+            clock,
         } => run(
             frames,
             flash.as_deref(),
@@ -243,6 +250,7 @@ fn main() -> Result<()> {
                 load: load_state.as_deref(),
                 save: save_state.as_deref(),
             },
+            clock.as_deref(),
         ),
     }
 }
@@ -265,9 +273,30 @@ enum Action {
 /// Instructions between the press and release of a `tap`.
 const TAP_INSTRUCTIONS: u64 = 400_000_000;
 
+/// Parses `--clock`: a civil date and time, or `now` for the host's.
+fn parse_clock(spec: &str) -> Result<ClockTime> {
+    let time = if spec == "now" {
+        jiff::ZonedDateTime::now().datetime()
+    } else {
+        spec.parse::<jiff::civil::DateTime>()
+            .with_context(|| format!("--clock {spec}"))?
+    };
+    if !(2000..=2099).contains(&time.year()) {
+        bail!("--clock: the camera's clock runs from 2000 to 2099");
+    }
+    Ok(ClockTime {
+        year: time.year() as u16,
+        month: time.month() as u8,
+        day: time.day() as u8,
+        hour: time.hour() as u8,
+        minute: time.minute() as u8,
+        second: time.second() as u8,
+    })
+}
+
 /// Parses `--input`: `instructions:event` items, sorted by time.
 fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
-    use novem_s9::{Button, Dial};
+    use novem_s9::{Button, Dial, ShutterStage};
     let button = |name: &str| -> Result<Button> {
         Ok(match name.to_ascii_lowercase().as_str() {
             "menu" | "set" | "menuset" => Button::MenuSet,
@@ -290,6 +319,15 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
         let at: u64 = parts[0].parse().context("--input time")?;
         match parts.get(1..).unwrap_or_default() {
             ["lcd"] => events.push((at, Action::SaveLcd)),
+            ["shutter", stage] => {
+                let stage = match *stage {
+                    "half" => ShutterStage::Half,
+                    "full" => ShutterStage::Full,
+                    "off" | "released" => ShutterStage::Released,
+                    other => bail!("unknown shutter stage {other}"),
+                };
+                events.push((at, Action::Send(InputEvent::Shutter(stage))));
+            }
             ["save"] => events.push((at, Action::SaveState)),
             ["press", name] => events.push((at, Action::Send(InputEvent::Press(button(name)?)))),
             ["release", name] => {
@@ -311,6 +349,12 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
                 }),
             )),
             ["untouch"] => events.push((at, Action::Send(InputEvent::TouchRelease))),
+            ["battery", percent] => events.push((
+                at,
+                Action::Send(InputEvent::Battery(
+                    percent.parse().context("--input battery percent")?,
+                )),
+            )),
             ["mode", name] => {
                 let position = novem_s9::ModeDial::ALL
                     .into_iter()
@@ -979,12 +1023,16 @@ fn run(
     input: Option<&str>,
     lcd: Option<&Path>,
     states: States<'_>,
+    clock: Option<&str>,
 ) -> Result<()> {
     let mut machine = Machine::default();
     if console {
         machine.console().lock().expect("console").echo = true;
     }
     machine.send(InputEvent::Power(true));
+    if let Some(clock) = clock {
+        machine.set_clock(parse_clock(clock)?);
+    }
 
     let options = BootOptions {
         cmdline: cmdline.map(str::to_owned),

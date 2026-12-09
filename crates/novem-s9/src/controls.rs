@@ -203,9 +203,11 @@ pub enum InputEvent {
     TouchRelease,
     /// The monitor was moved by hand to this pose.
     Monitor(Monitor),
+    /// A battery with this much charge, in percent, is in the camera.
+    Battery(u8),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InputState {
     pressed: u32,
     pub shutter: ShutterStage,
@@ -215,6 +217,24 @@ pub struct InputState {
     pub control_dial: i64,
     pub touch: Option<(u16, u16)>,
     pub monitor: Monitor,
+    /// Battery charge in percent.
+    pub battery: u8,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            pressed: 0,
+            shutter: ShutterStage::default(),
+            mode_dial: ModeDial::default(),
+            power: false,
+            front_dial: 0,
+            control_dial: 0,
+            touch: None,
+            monitor: Monitor::default(),
+            battery: 100,
+        }
+    }
 }
 
 impl InputState {
@@ -252,6 +272,7 @@ impl InputState {
             InputEvent::Touch { x, y } => self.touch = Some((x, y)),
             InputEvent::TouchRelease => self.touch = None,
             InputEvent::Monitor(pose) => self.monitor = pose,
+            InputEvent::Battery(percent) => self.battery = percent.min(100),
         }
         *self != before
     }

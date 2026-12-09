@@ -38,7 +38,6 @@ const DEFAULT_LEVEL: u16 = 0x200;
 /// (0x11C7A01A0) takes the lower of it and the system controller's scaled
 /// battery reading, and powers off below 6.43 V.
 const BATTERY_CHANNEL: usize = 2;
-const BATTERY_LEVEL: u16 = 800;
 
 #[derive(Debug)]
 pub struct PmcAdc {
@@ -47,22 +46,25 @@ pub struct PmcAdc {
     inputs: [u16; 8],
     lines: SharedIrqLines,
     irq: u32,
+    battery: super::power::SharedBattery,
     now: Cycles,
     done_at: Option<Cycles>,
 }
 
 impl PmcAdc {
-    pub fn new(name: impl Into<String>, lines: SharedIrqLines, irq: u32) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        lines: SharedIrqLines,
+        irq: u32,
+        battery: super::power::SharedBattery,
+    ) -> Self {
         Self {
             name: name.into(),
             registers: [0; 0x40],
-            inputs: {
-                let mut inputs = [DEFAULT_LEVEL; 8];
-                inputs[BATTERY_CHANNEL] = BATTERY_LEVEL;
-                inputs
-            },
+            inputs: [DEFAULT_LEVEL; 8],
             lines,
             irq,
+            battery,
             now: 0,
             done_at: None,
         }
@@ -88,6 +90,7 @@ impl PmcAdc {
             return;
         }
         self.done_at = None;
+        self.inputs[BATTERY_CHANNEL] = self.battery.load(std::sync::atomic::Ordering::Relaxed);
         let selected = self.reg(CONTROL) & 0xFF;
         for channel in 0..8u64 {
             if selected & (1 << channel) != 0 {
@@ -181,7 +184,8 @@ mod tests {
     #[test]
     fn a_conversion_fills_the_selected_channels_and_interrupts() {
         let lines = novem_core::irq::IrqLines::new();
-        let mut adc = PmcAdc::new("adc", lines.clone(), 394);
+        let battery = super::super::power::shared_battery(80);
+        let mut adc = PmcAdc::new("adc", lines.clone(), 394, battery.clone());
         adc.write(CONTROL, AccessSize::Word, 0x200 | 0x05);
         adc.write(CONTROL, AccessSize::Word, 0x200 | 0x05 | u64::from(START));
         assert_eq!(adc.read(STATUS, AccessSize::Word) & 1, 1, "busy");
@@ -193,10 +197,7 @@ mod tests {
             u64::from(DEFAULT_LEVEL)
         );
         assert_eq!(adc.read(RESULTS + 4, AccessSize::Word), 0);
-        assert_eq!(
-            adc.read(RESULTS + 8, AccessSize::Word),
-            u64::from(BATTERY_LEVEL)
-        );
+        assert_eq!(adc.read(RESULTS + 8, AccessSize::Word), 806);
         // The handler writes the flags back as zero.
         let status = adc.read(STATUS, AccessSize::Word);
         adc.write(STATUS, AccessSize::Word, status & 0xFFF1);

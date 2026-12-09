@@ -18,7 +18,8 @@ use eframe::egui::{
 };
 use novem_core::Framebuffer;
 use novem_s9::{
-    Button, InputEvent, InputState, Machine, Monitor, RunState, ShutterStage, Status, private,
+    Button, ClockTime, InputEvent, InputState, Machine, Monitor, RunState, ShutterStage, Status,
+    private,
 };
 
 use self::storage::Storage;
@@ -292,6 +293,7 @@ impl NovemApp {
             Ok(loaded) => {
                 self.firmware = Some(loaded.describe());
                 self.storage.installed = loaded.installed.is_some();
+                machine.set_clock(host_clock());
                 self.core = Core::Running(Emulation::spawn(*machine));
                 self.send(InputEvent::Power(true), 0.0);
             }
@@ -619,6 +621,19 @@ fn private_dir() -> Option<PathBuf> {
         .ok()
         .and_then(|cwd| private::find_root(&cwd))
         .or_else(private::user_root)
+}
+
+/// The host's local time, for the camera's clock to start from.
+fn host_clock() -> ClockTime {
+    let now = jiff::ZonedDateTime::now();
+    ClockTime {
+        year: now.year().max(2000) as u16,
+        month: now.month() as u8,
+        day: now.day() as u8,
+        hour: now.hour() as u8,
+        minute: now.minute() as u8,
+        second: now.second() as u8,
+    }
 }
 
 /// The preset after the one the monitor is closest to.

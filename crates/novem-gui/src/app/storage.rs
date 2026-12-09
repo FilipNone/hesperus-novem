@@ -264,6 +264,7 @@ impl NovemApp {
                     files::reveal(card.root());
                 }
             }
+            Ask::Battery(percent) => self.send(InputEvent::Battery(percent), now),
             Ask::RemoveFromCard(name) => {
                 if let Some(card) = &self.storage.card
                     && let Err(error) = card.remove(&name)
