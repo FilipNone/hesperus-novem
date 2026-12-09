@@ -141,6 +141,9 @@ fn emulate(
 fn refresh(machine: &mut Machine, published: &Arc<Mutex<Published>>) {
     let bytes = machine.console().lock().expect("console").take();
     let status = machine.status();
+    if !machine.cores_empty() {
+        machine.scan_out();
+    }
     let lcd = Arc::new(machine.lcd().as_bytes().to_vec());
     let mut out = published.lock().expect("published");
     if !bytes.is_empty() {
@@ -1622,6 +1625,7 @@ mod tests {
         let mut app = NovemApp::with_camera(&ctx, Camera::plain());
         app.boot(&Request {
             flash: Some(image),
+            cmdline: Some(novem_s9::boot::BRINGUP_CMDLINE.to_owned()),
             ..Request::default()
         });
         assert!(app.firmware_error.is_none(), "{:?}", app.firmware_error);
@@ -1673,6 +1677,141 @@ mod tests {
             app.console
         );
     }
+
+    /// Boots a whole flash image in the GUI, presses through the first-start
+    /// screens with the keyboard and opens the firmware's menu. Writes the
+    /// window and the LCD at each step to target/snapshots. Set
+    /// `NOVEM_FIRMWARE` to the flash image, or install one in the GUI.
+    #[test]
+    #[ignore = "needs a whole flash image; slow; writes target/snapshots"]
+    fn firmware_menu() {
+        use crate::snapshot::Canvas;
+
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let found = || firmware::discover(private::find_root(manifest).as_deref());
+        let Some(image) = std::env::var_os("NOVEM_FIRMWARE")
+            .map(PathBuf::from)
+            .or_else(found)
+        else {
+            println!("skipped: set NOVEM_FIRMWARE, or install firmware in the GUI");
+            return;
+        };
+        let out = manifest.join("../../target/snapshots");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let ctx = Context::default();
+        let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+        app.boot(&Request {
+            flash: Some(image),
+            ..Request::default()
+        });
+        assert!(app.firmware_error.is_none(), "{:?}", app.firmware_error);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let mut canvas = Canvas::new(1600, 1000, BACKDROP);
+        let mut frame = 0u32;
+        let mut step = |app: &mut NovemApp, events: Vec<Event>| {
+            frame += 1;
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.frame(ui, None));
+            canvas.update(&output.textures_delta);
+            output.textures_delta.clear();
+            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            canvas.clear(BACKDROP);
+            canvas.paint(&shapes, 1.0);
+        };
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Runs the machine to `at` instructions, keeping the window live.
+        fn wait(app: &mut NovemApp, step: &mut impl FnMut(&mut NovemApp, Vec<Event>), at: u64) {
+            let deadline = Instant::now() + Duration::from_secs(3600);
+            while app.status().instructions < at {
+                assert!(Instant::now() < deadline, "the machine stalled");
+                assert!(
+                    matches!(app.status().run_state, RunState::Running),
+                    "{:?}",
+                    app.status().run_state
+                );
+                step(app, vec![]);
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let lcd = |app: &NovemApp, name: &str| {
+            let Core::Running(emu) = &app.core else {
+                panic!("not running");
+            };
+            let published = emu.published.lock().unwrap();
+            let [w, h] = published.lcd_size;
+            image::save_buffer(
+                out.join(format!("{name}.png")),
+                &published.lcd,
+                w as u32,
+                h as u32,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+            published
+                .lcd
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[..3] != [0, 0, 0])
+                .count()
+        };
+
+        for &(at, pressed, name) in MENU_SCRIPT {
+            wait(&mut app, &mut step, at);
+            if let Some(k) = pressed {
+                step(&mut app, vec![key(k, true)]);
+                wait(&mut app, &mut step, at + TAP);
+                step(&mut app, vec![key(k, false)]);
+            }
+            if !name.is_empty() {
+                // Give the display task a frame to show the result.
+                let settled = app.status().instructions + SETTLE;
+                wait(&mut app, &mut step, settled);
+                let lit = lcd(&app, name);
+                println!("{name}: {lit} lit pixels");
+                assert!(lit > 0, "{name}: the LCD is blank");
+            }
+        }
+        image::save_buffer(
+            out.join("firmware-menu.png"),
+            &canvas.rgba(),
+            canvas.width as u32,
+            canvas.height as u32,
+            image::ColorType::Rgba8,
+        )
+        .unwrap();
+    }
+
+    /// Instructions a key stays down, and the wait after it before the LCD
+    /// is read. The application polls the keys every frame or two.
+    const TAP: u64 = 60_000_000;
+    const SETTLE: u64 = 500_000_000;
+
+    /// (instructions, key, LCD snapshot name). The first start asks for the
+    /// time zone and the clock before anything else.
+    const MENU_SCRIPT: &[(u64, Option<Key>, &str)] = &[
+        (700_000_000, None, "menu-00-time-zone-prompt"),
+        (1_000_000_000, Some(Key::Enter), "menu-01-time-zone"),
+        (1_700_000_000, Some(Key::Enter), "menu-02-clock-prompt"),
+        (2_400_000_000, Some(Key::Enter), "menu-03-clock-set"),
+        (3_100_000_000, Some(Key::ArrowUp), "menu-04-clock-changed"),
+        (3_800_000_000, Some(Key::Enter), "menu-05-clock-done"),
+        (4_500_000_000, Some(Key::Enter), "menu-06-lens-prompt"),
+        (5_200_000_000, Some(Key::Enter), "menu-07-live-view"),
+        (5_900_000_000, Some(Key::Enter), "menu-08-menu"),
+    ];
 
     /// Renders the README images into docs/images. Uses the plain drawing
     /// only, so the output is safe to commit.

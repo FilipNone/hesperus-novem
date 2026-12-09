@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+image.workspace = true
 novem-core.workspace = true
 novem-firmware.workspace = true
 novem-s9.workspace = true

@@ -73,9 +73,26 @@ enum Command {
         /// Replace the kernel command line in the device tree.
         #[arg(long)]
         cmdline: Option<String>,
-        /// Dump memory after the run, as `address:length` in hex.
+        /// Dump memory after the run, as `address:length` in hex, or `address:length:file` to write raw bytes; separate several with commas.
         #[arg(long)]
         dump: Option<String>,
+        /// Boot the whole camera: the application on cores 0 to 2 and
+        /// Linux on core 3, instead of Linux alone.
+        #[arg(long)]
+        camera: bool,
+        /// Translate a virtual address after the run, as `core:address`.
+        #[arg(long)]
+        translate: Option<String>,
+        /// Input to send while running, as `instructions:event` with the
+        /// instruction count in decimal; separate several with commas.
+        /// Events: `press:BUTTON`, `release:BUTTON`, `tap:BUTTON[:INSTRUCTIONS]` and
+        /// `rotate:DIAL:DETENTS`, and `lcd`, which saves the LCD next to
+        /// --lcd. Needs --instructions.
+        #[arg(long)]
+        input: Option<String>,
+        /// Write the LCD to this PNG file after the run.
+        #[arg(long)]
+        lcd: Option<PathBuf>,
     },
 }
 
@@ -192,6 +209,10 @@ fn main() -> Result<()> {
             state,
             cmdline,
             dump,
+            camera,
+            translate,
+            input,
+            lcd,
         } => run(
             frames,
             flash.as_deref(),
@@ -201,8 +222,87 @@ fn main() -> Result<()> {
             state,
             cmdline.as_deref(),
             dump.as_deref(),
+            camera,
+            translate.as_deref(),
+            input.as_deref(),
+            lcd.as_deref(),
         ),
     }
+}
+
+/// Instructions between the press and release of a `tap`.
+const TAP_INSTRUCTIONS: u64 = 400_000_000;
+
+/// Parses `--input`: `instructions:event` items, sorted by time. A `None`
+/// event is `instructions:lcd`, a request to save the LCD then.
+fn parse_inputs(spec: &str) -> Result<Vec<(u64, Option<InputEvent>)>> {
+    use novem_s9::{Button, Dial};
+    let button = |name: &str| -> Result<Button> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "menu" | "set" | "menuset" => Button::MenuSet,
+            "up" => Button::Up,
+            "down" => Button::Down,
+            "left" => Button::Left,
+            "right" => Button::Right,
+            "cancel" | "back" => Button::CancelDelete,
+            "qmenu" | "q" => Button::QuickMenu,
+            "disp" => Button::Disp,
+            "play" | "playback" => Button::Playback,
+            "rec" => Button::VideoRec,
+            "afon" => Button::AfOn,
+            other => bail!("unknown button {other}"),
+        })
+    };
+    let mut events = Vec::new();
+    for item in spec.split(',').filter(|item| !item.trim().is_empty()) {
+        let parts: Vec<&str> = item.trim().split(':').collect();
+        let at: u64 = parts[0].parse().context("--input time")?;
+        match parts.get(1..).unwrap_or_default() {
+            ["lcd"] => events.push((at, None)),
+            ["press", name] => events.push((at, Some(InputEvent::Press(button(name)?)))),
+            ["release", name] => events.push((at, Some(InputEvent::Release(button(name)?)))),
+            ["tap", name] | ["tap", name, _] => {
+                let held = match parts.get(3) {
+                    Some(held) => held.parse().context("--input tap length")?,
+                    None => TAP_INSTRUCTIONS,
+                };
+                events.push((at, Some(InputEvent::Press(button(name)?))));
+                events.push((at + held, Some(InputEvent::Release(button(name)?))));
+            }
+            ["rotate", dial, detents] => {
+                let dial = match *dial {
+                    "front" => Dial::Front,
+                    "control" | "rear" => Dial::Control,
+                    other => bail!("unknown dial {other}"),
+                };
+                events.push((
+                    at,
+                    Some(InputEvent::Rotate {
+                        dial,
+                        detents: detents.parse().context("--input detents")?,
+                    }),
+                ));
+            }
+            _ => bail!("bad --input item {item}"),
+        }
+    }
+    events.sort_by_key(|(at, _)| *at);
+    Ok(events)
+}
+
+fn save_lcd(machine: &mut Machine, path: &Path) -> Result<()> {
+    if !machine.cores_empty() {
+        machine.scan_out();
+    }
+    let screen = machine.lcd();
+    image::save_buffer(
+        path,
+        screen.as_bytes(),
+        screen.width() as u32,
+        screen.height() as u32,
+        image::ColorType::Rgba8,
+    )
+    .with_context(|| format!("writing {}", path.display()))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -825,6 +925,10 @@ fn run(
     state: bool,
     cmdline: Option<&str>,
     dump: Option<&str>,
+    camera: bool,
+    translate: Option<&str>,
+    input: Option<&str>,
+    lcd: Option<&Path>,
 ) -> Result<()> {
     let mut machine = Machine::default();
     if console {
@@ -836,6 +940,8 @@ fn run(
         cmdline: cmdline.map(str::to_owned),
     };
     let loaded = match (flash, program) {
+        (Some(path), None) if camera => machine.boot_camera(&read(path)?)?,
+        (None, Some(_)) if camera => bail!("--camera needs a full flash image"),
         (Some(path), None) => machine.boot_from_flash_with(&read(path)?, &options)?,
         (None, Some(path)) => machine.boot_from_program_with(&read(path)?, &options)?,
         (None, None) => Vec::new(),
@@ -851,7 +957,36 @@ fn run(
     let mut fault = None;
     match instructions {
         Some(limit) => {
-            if let Err(error) = machine.run_instructions(limit) {
+            let mut done = 0;
+            for (at, event) in parse_inputs(input.unwrap_or(""))? {
+                if at > done {
+                    if let Err(error) = machine.run_instructions(at.min(limit) - done.min(limit)) {
+                        fault = Some(error);
+                        break;
+                    }
+                    done = at;
+                }
+                if done >= limit {
+                    break;
+                }
+                match event {
+                    Some(event) => {
+                        println!("Input         {done} {event:?}");
+                        machine.send(event);
+                    }
+                    None => {
+                        let path = lcd
+                            .context("an lcd input item needs --lcd")?
+                            .with_extension(format!("{done}.png"));
+                        save_lcd(&mut machine, &path)?;
+                        println!("LCD           {done} {}", path.display());
+                    }
+                }
+            }
+            if fault.is_none()
+                && done < limit
+                && let Err(error) = machine.run_instructions(limit - done)
+            {
                 fault = Some(error);
             }
         }
@@ -866,6 +1001,10 @@ fn run(
                 }
             }
         }
+    }
+
+    if let Some(path) = lcd {
+        save_lcd(&mut machine, path)?;
     }
 
     let status = machine.status();
@@ -896,23 +1035,79 @@ fn run(
         }
     }
 
+    if std::env::var_os("NOVEM_TRACE_WAITS").is_some() {
+        for call in novem_core::diag::calls_pending() {
+            let args: Vec<String> = call.args.iter().map(|a| format!("{a:#x}")).collect();
+            println!(
+                "Waiting       cpu{} fn={:#x} args=[{}] lr={:#x} sp={:#x} since={} stack:{}",
+                call.core,
+                call.function,
+                args.join(" "),
+                call.lr,
+                call.sp,
+                call.at,
+                call.stack
+            );
+        }
+    }
+
+    if let Some(spec) = translate {
+        let (core, addrs) = spec
+            .split_once(':')
+            .context("--translate wants core:address")?;
+        let core: usize = core.parse()?;
+        for addr in addrs.split(',') {
+            let addr = u64::from_str_radix(addr.trim().trim_start_matches("0x"), 16)?;
+            match machine.debug_translate(core, addr) {
+                Some(paddr) => println!("Translate     core {core} {addr:#x} -> {paddr:#x}"),
+                None => println!("Translate     core {core} {addr:#x} -> fault"),
+            }
+        }
+    }
+
+    for (addr, count, pc) in machine.bus().hot_device_registers(8) {
+        if count >= 1000 {
+            println!("Hot read      {addr:#014x} x{count} last pc={pc:#x}");
+        }
+    }
+
     let mut records: Vec<_> = machine.bus().unmapped_accesses().cloned().collect();
-    records.sort_by_key(|r| std::cmp::Reverse(r.count));
-    for record in records.iter().take(20) {
+    if std::env::var_os("NOVEM_UNMAPPED_RECENT").is_some() {
+        records.sort_by_key(|r| std::cmp::Reverse(r.last_at));
+    } else {
+        records.sort_by_key(|r| std::cmp::Reverse(r.count));
+    }
+    let shown = std::env::var("NOVEM_UNMAPPED")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(20);
+    for record in records.iter().take(shown) {
         println!(
-            "Unmapped      {:#014x} {:?} {:?} x{} last={:?}",
-            record.addr, record.kind, record.size, record.count, record.last_value
+            "Unmapped      {:#014x} {:?} {:?} x{} last={:?} at={} pc={:#x}",
+            record.addr,
+            record.kind,
+            record.size,
+            record.count,
+            record.last_value,
+            record.last_at,
+            record.last_pc
         );
     }
 
-    if let Some(spec) = dump {
-        let (addr, len) = spec
-            .split_once(':')
-            .ok_or_else(|| anyhow::anyhow!("--dump expects address:length"))?;
+    for spec in dump.into_iter().flat_map(|specs| specs.split(',')) {
+        let mut parts = spec.splitn(3, ':');
+        let (Some(addr), Some(len)) = (parts.next(), parts.next()) else {
+            bail!("--dump expects address:length[:file]");
+        };
         let addr = u64::from_str_radix(addr.trim_start_matches("0x"), 16)?;
         let len = usize::from_str_radix(len.trim_start_matches("0x"), 16)?;
-        println!("--- memory {addr:#x} +{len:#x} ---");
         let bytes = machine.dump_memory(addr, len);
+        if let Some(path) = parts.next() {
+            fs::write(path, &bytes)?;
+            println!("--- memory {addr:#x} +{len:#x} -> {path} ---");
+            continue;
+        }
+        println!("--- memory {addr:#x} +{len:#x} ---");
         for (index, chunk) in bytes.chunks(16).enumerate() {
             let mut line = format!("{:#014x}  ", addr + (index * 16) as u64);
             for byte in chunk {
@@ -925,6 +1120,10 @@ fn run(
     if state && let Some(text) = machine.cpu_state() {
         println!("--- cpu ---");
         print!("{text}");
+        for (name, text) in machine.bus().describe_devices() {
+            println!("--- {name} ---");
+            print!("{text}");
+        }
     }
 
     if let Some(fault) = fault {

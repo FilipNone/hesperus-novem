@@ -12,7 +12,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use novem_s9::boot::BRINGUP_CMDLINE;
+use novem_s9::boot::{BRINGUP_CMDLINE, Loader1Header};
 use novem_s9::install::Installed;
 use novem_s9::private::CameraFiles;
 use novem_s9::{BootError, BootOptions, Machine};
@@ -100,6 +100,23 @@ fn boot(
     installed: Option<Installed>,
 ) -> Result<Loaded, String> {
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    // A whole flash image with loader1 at its start boots like the camera.
+    // An explicit command line still asks for the Linux-only bring-up.
+    let whole = request.program.is_none()
+        && request.flash_base == 0
+        && request.cmdline.is_none()
+        && Loader1Header::parse(&bytes).is_ok();
+    if whole {
+        return match machine.boot_camera(&bytes) {
+            Ok(images) => Ok(Loaded {
+                path,
+                images: images.len(),
+                layout: "whole camera",
+                installed,
+            }),
+            Err(error) => Err(format!("{}: {error}", path.display())),
+        };
+    }
     let options = BootOptions {
         cmdline: Some(
             request

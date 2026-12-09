@@ -2322,6 +2322,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "image",
  "novem-core",
  "novem-firmware",
  "novem-s9",
