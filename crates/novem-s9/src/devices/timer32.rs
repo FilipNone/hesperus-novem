@@ -26,7 +26,7 @@ const UF: u32 = 1 << 2;
 const INTE: u32 = 1 << 3;
 const RELD: u32 = 1 << 4;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Channel {
     control: u32,
     count: u32,
@@ -140,6 +140,14 @@ impl ReloadTimers {
 }
 
 impl Device for ReloadTimers {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: channels, last_tick)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => channels, last_tick)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

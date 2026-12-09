@@ -127,6 +127,14 @@ impl DisplayController {
 }
 
 impl Device for DisplayController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: registers, now, next_frame)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => registers, now, next_frame)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

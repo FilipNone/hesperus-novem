@@ -10,7 +10,7 @@ pub(crate) const TIMER_VIRT: usize = 1;
 pub(crate) const TIMER_HYP: usize = 2;
 pub(crate) const TIMER_SECURE: usize = 3;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Timer {
     pub intid: u32,
     pub enabled: bool,

@@ -61,7 +61,7 @@ const PORT_MENU_SET: u32 = 1 << 12;
 const PORT_IDLE: u32 = 0x00FF_FFFF;
 
 /// Calendar time the controller reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClockTime {
     pub year: u16,
     pub month: u8,
@@ -86,7 +86,7 @@ impl Default for ClockTime {
 
 /// What the controller's pins see: the buttons, the mode dial and the
 /// battery. The machine updates it as input arrives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PanelLines {
     pub port: u32,
     pub adc: [u16; 16],
@@ -248,6 +248,14 @@ impl SystemController {
 }
 
 impl SerialPeer for SystemController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: frame, registers, output_port)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => frame, registers, output_port)
+    }
+
     fn receive(&mut self, byte: u8) -> Vec<u8> {
         self.frame.push(byte);
         if self.frame.len() < COMMAND_LEN {

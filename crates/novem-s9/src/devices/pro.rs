@@ -101,6 +101,20 @@ impl Pro {
 }
 
 impl Device for Pro {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::state::encode(&(
+            novem_core::state::Blob(self.regs.save_state()?),
+            self.now,
+            self.next_vd,
+        ))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let regs: novem_core::state::Blob;
+        (regs, self.now, self.next_vd) = novem_core::state::decode(state)?;
+        self.regs.load_state(&regs.0)
+    }
+
     fn name(&self) -> &str {
         self.regs.name()
     }

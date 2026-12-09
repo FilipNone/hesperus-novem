@@ -5,10 +5,22 @@ use std::collections::BTreeMap;
 
 use crate::device::{Device, DmaMemory};
 use crate::irq::IrqController;
-use crate::memory::Memory;
+use crate::memory::{Memory, MemoryImage};
 use crate::sched::Cycles;
+use crate::state::{Blob, StateError, StateResult};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// What [`Bus::save_state`] keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BusState {
+    memories: Vec<(String, MemoryImage)>,
+    devices: Vec<(String, Blob)>,
+    latched: Vec<(u64, u8)>,
+    now: Cycles,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub enum AccessSize {
     Byte,
     Half,
@@ -512,6 +524,70 @@ impl Bus {
         device.as_irq_controller()
     }
 
+    /// Every memory's contents and every device's state, by mapping name,
+    /// plus what unmapped addresses latched.
+    pub fn save_state(&self) -> StateResult<BusState> {
+        let mut state = BusState {
+            now: self.now,
+            ..BusState::default()
+        };
+        for mapping in &self.mappings {
+            match &mapping.target {
+                Target::Memory(memory) => {
+                    state.memories.push((mapping.name.clone(), memory.image()))
+                }
+                Target::Device(device) => state
+                    .devices
+                    .push((mapping.name.clone(), Blob(device.save_state()?))),
+            }
+        }
+        state.latched = self.latched.iter().map(|(a, v)| (*a, *v)).collect();
+        state.latched.sort_unstable();
+        Ok(state)
+    }
+
+    /// Restores [`Bus::save_state`] into a bus with the same mappings.
+    /// Host page pointers and translated code from before go stale.
+    pub fn load_state(&mut self, state: &BusState) -> StateResult<()> {
+        let saved = state.memories.len() + state.devices.len();
+        if saved != self.mappings.len() {
+            return Err(StateError::Mismatch(format!(
+                "{saved} saved regions, {} mapped",
+                self.mappings.len()
+            )));
+        }
+        for (name, image) in &state.memories {
+            match self.mappings.iter_mut().find(|m| &m.name == name) {
+                Some(Mapping {
+                    target: Target::Memory(memory),
+                    ..
+                }) => memory.restore(image)?,
+                _ => return Err(StateError::Mismatch(format!("no memory called {name}"))),
+            }
+        }
+        for (name, bytes) in &state.devices {
+            match self.mappings.iter_mut().find(|m| &m.name == name) {
+                Some(Mapping {
+                    target: Target::Device(device),
+                    ..
+                }) => device
+                    .load_state(&bytes.0)
+                    .map_err(|err| StateError::Format(format!("{name}: {err}")))?,
+                _ => return Err(StateError::Mismatch(format!("no device called {name}"))),
+            }
+        }
+        self.latched = state.latched.iter().copied().collect();
+        self.now = state.now;
+        self.code_pages.clear();
+        self.code_epoch += 1;
+        self.code_writes.clear();
+        self.irq_touched = true;
+        self.find_active();
+        self.generation = next_generation();
+        self.map_generation = next_generation();
+        Ok(())
+    }
+
     /// A mapped device by name, for machine wiring and tests.
     pub fn device_mut(&mut self, name: &str) -> Option<&mut dyn Device> {
         let mapping = self.mappings.iter_mut().find(|m| m.name == name)?;
@@ -908,6 +984,27 @@ mod tests {
         assert_eq!(bus.read_u8(0x0000_0005).unwrap(), 0xEE);
         bus.write_u32(0x2000_0004, 0x55).unwrap();
         assert_eq!(bus.read_u32(0x2000_0004).unwrap(), 0x55);
+    }
+
+    #[test]
+    fn state_carries_memory_devices_and_latches() {
+        let mut saved = bus();
+        saved.set_policy(UnmappedPolicy::Latch);
+        saved.write_u32(0x1000_0010, 0xDEAD_BEEF).unwrap();
+        saved.write_u32(0x2000_0004, 0x55).unwrap();
+        saved.write_u8(0x3000_0000, 0x42).unwrap();
+        let state = saved.save_state().unwrap();
+        let mut other = bus();
+        other.set_policy(UnmappedPolicy::Latch);
+        other.load_state(&state).unwrap();
+        assert_eq!(other.read_u32(0x1000_0010).unwrap(), 0xDEAD_BEEF);
+        assert_eq!(other.read_u32(0x2000_0004).unwrap(), 0x55);
+        assert_eq!(other.read_u8(0x3000_0000).unwrap(), 0x42);
+        other.unmap("stub");
+        assert!(matches!(
+            other.load_state(&state),
+            Err(StateError::Mismatch(_))
+        ));
     }
 
     #[test]

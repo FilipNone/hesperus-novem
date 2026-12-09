@@ -42,10 +42,11 @@ const SECOND: usize = 0x3_1000;
 const CONTROL_HALTED: u64 = 0x04;
 const CONTROL_RESET: u64 = 0x14;
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct State {
     data: Vec<u8>,
     code: Vec<u8>,
+    #[serde(with = "novem_core::state::big_array")]
     control: [u32; 0x40],
 }
 
@@ -147,6 +148,28 @@ impl Apu {
 }
 
 impl Device for Apu {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        // The three windows share one state; the control window keeps it.
+        if self.window != ApuWindow::Control {
+            return Ok(Vec::new());
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| novem_core::StateError::Format("apu".into()))?;
+        novem_core::state::encode(&*state)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        if self.window == ApuWindow::Control {
+            let loaded = novem_core::state::decode(state)?;
+            if let Ok(mut shared) = self.state.lock() {
+                *shared = loaded;
+            }
+        }
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         self.name
     }

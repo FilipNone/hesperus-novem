@@ -93,6 +93,15 @@ enum Command {
         /// Write the LCD to this PNG file after the run.
         #[arg(long)]
         lcd: Option<PathBuf>,
+        /// Carry on from a state saved by --save-state. Boot the same image
+        /// the same way as the run that saved it; instruction counts in
+        /// --instructions and --input continue from the saved run.
+        #[arg(long)]
+        load_state: Option<PathBuf>,
+        /// Save the machine to this file after the run. A `save` item in
+        /// --input saves it next to this path during the run.
+        #[arg(long)]
+        save_state: Option<PathBuf>,
     },
 }
 
@@ -213,6 +222,8 @@ fn main() -> Result<()> {
             translate,
             input,
             lcd,
+            load_state,
+            save_state,
         } => run(
             frames,
             flash.as_deref(),
@@ -226,16 +237,34 @@ fn main() -> Result<()> {
             translate.as_deref(),
             input.as_deref(),
             lcd.as_deref(),
+            States {
+                load: load_state.as_deref(),
+                save: save_state.as_deref(),
+            },
         ),
     }
+}
+
+/// Where `run` loads and saves machine states.
+#[derive(Debug, Clone, Copy)]
+struct States<'a> {
+    load: Option<&'a Path>,
+    save: Option<&'a Path>,
+}
+
+/// Something `--input` asks for at a point in the run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Send(InputEvent),
+    SaveLcd,
+    SaveState,
 }
 
 /// Instructions between the press and release of a `tap`.
 const TAP_INSTRUCTIONS: u64 = 400_000_000;
 
-/// Parses `--input`: `instructions:event` items, sorted by time. A `None`
-/// event is `instructions:lcd`, a request to save the LCD then.
-fn parse_inputs(spec: &str) -> Result<Vec<(u64, Option<InputEvent>)>> {
+/// Parses `--input`: `instructions:event` items, sorted by time.
+fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
     use novem_s9::{Button, Dial};
     let button = |name: &str| -> Result<Button> {
         Ok(match name.to_ascii_lowercase().as_str() {
@@ -258,16 +287,19 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Option<InputEvent>)>> {
         let parts: Vec<&str> = item.trim().split(':').collect();
         let at: u64 = parts[0].parse().context("--input time")?;
         match parts.get(1..).unwrap_or_default() {
-            ["lcd"] => events.push((at, None)),
-            ["press", name] => events.push((at, Some(InputEvent::Press(button(name)?)))),
-            ["release", name] => events.push((at, Some(InputEvent::Release(button(name)?)))),
+            ["lcd"] => events.push((at, Action::SaveLcd)),
+            ["save"] => events.push((at, Action::SaveState)),
+            ["press", name] => events.push((at, Action::Send(InputEvent::Press(button(name)?)))),
+            ["release", name] => {
+                events.push((at, Action::Send(InputEvent::Release(button(name)?))));
+            }
             ["tap", name] | ["tap", name, _] => {
                 let held = match parts.get(3) {
                     Some(held) => held.parse().context("--input tap length")?,
                     None => TAP_INSTRUCTIONS,
                 };
-                events.push((at, Some(InputEvent::Press(button(name)?))));
-                events.push((at + held, Some(InputEvent::Release(button(name)?))));
+                events.push((at, Action::Send(InputEvent::Press(button(name)?))));
+                events.push((at + held, Action::Send(InputEvent::Release(button(name)?))));
             }
             ["rotate", dial, detents] => {
                 let dial = match *dial {
@@ -277,7 +309,7 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Option<InputEvent>)>> {
                 };
                 events.push((
                     at,
-                    Some(InputEvent::Rotate {
+                    Action::Send(InputEvent::Rotate {
                         dial,
                         detents: detents.parse().context("--input detents")?,
                     }),
@@ -929,6 +961,7 @@ fn run(
     translate: Option<&str>,
     input: Option<&str>,
     lcd: Option<&Path>,
+    states: States<'_>,
 ) -> Result<()> {
     let mut machine = Machine::default();
     if console {
@@ -954,35 +987,70 @@ fn run(
         );
     }
 
+    if let Some(path) = states.load {
+        let started = std::time::Instant::now();
+        machine
+            .load_state(&read(path)?)
+            .with_context(|| format!("loading {}", path.display()))?;
+        println!(
+            "Loaded        {} at {} instructions in {:.1}s",
+            path.display(),
+            machine.instructions(),
+            started.elapsed().as_secs_f64()
+        );
+    }
+    let save_state = |machine: &Machine, path: &Path| -> Result<()> {
+        let started = std::time::Instant::now();
+        let bytes = machine.save_state()?;
+        fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
+        println!(
+            "Saved         {} ({} MiB in {:.1}s)",
+            path.display(),
+            bytes.len() >> 20,
+            started.elapsed().as_secs_f64()
+        );
+        Ok(())
+    };
+
     let mut fault = None;
     match instructions {
         Some(limit) => {
-            let mut done = 0;
-            for (at, event) in parse_inputs(input.unwrap_or(""))? {
-                if at > done {
-                    if let Err(error) = machine.run_instructions(at.min(limit) - done.min(limit)) {
-                        fault = Some(error);
-                        break;
-                    }
-                    done = at;
-                }
-                if done >= limit {
+            // Times count every instruction the machine ran, so they carry
+            // on from a loaded state.
+            for (at, action) in parse_inputs(input.unwrap_or(""))? {
+                let done = machine.instructions();
+                if at > done
+                    && let Err(error) = machine.run_instructions(at.min(limit).saturating_sub(done))
+                {
+                    fault = Some(error);
                     break;
                 }
-                match event {
-                    Some(event) => {
+                let done = machine.instructions();
+                if done >= limit || at > limit {
+                    break;
+                }
+                match action {
+                    Action::Send(event) => {
                         println!("Input         {done} {event:?}");
                         machine.send(event);
                     }
-                    None => {
+                    Action::SaveLcd => {
                         let path = lcd
                             .context("an lcd input item needs --lcd")?
-                            .with_extension(format!("{done}.png"));
+                            .with_extension(format!("{at}.png"));
                         save_lcd(&mut machine, &path)?;
                         println!("LCD           {done} {}", path.display());
                     }
+                    Action::SaveState => {
+                        let path = states
+                            .save
+                            .context("a save input item needs --save-state")?
+                            .with_extension(format!("{at}.novem-state"));
+                        save_state(&machine, &path)?;
+                    }
                 }
             }
+            let done = machine.instructions();
             if fault.is_none()
                 && done < limit
                 && let Err(error) = machine.run_instructions(limit - done)
@@ -1005,6 +1073,9 @@ fn run(
 
     if let Some(path) = lcd {
         save_lcd(&mut machine, path)?;
+    }
+    if let Some(path) = states.save {
+        save_state(&machine, path)?;
     }
 
     let status = machine.status();

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Novem contributors
 
 use crate::bus::AccessSize;
+use crate::state::{Blob, StateError, StateResult};
 
 const CHUNK_SHIFT: u32 = 20;
 const CHUNK_LEN: usize = 1 << CHUNK_SHIFT;
@@ -268,6 +269,69 @@ impl Memory {
         let span = self.span(offset, len)?;
         Some(span.map(|at| self.byte(at)).collect())
     }
+
+    /// The pages that aren't all zeros, for a saved state.
+    pub fn image(&self) -> MemoryImage {
+        let mut image = MemoryImage {
+            len: self.len as u64,
+            pages: Vec::new(),
+            data: Blob(Vec::new()),
+        };
+        let mut add = |first: usize, bytes: &[u8]| {
+            for (index, page) in bytes.chunks(IMAGE_PAGE).enumerate() {
+                if page.iter().any(|b| *b != 0) {
+                    image.pages.push((first + index) as u32);
+                    image.data.0.extend_from_slice(page);
+                    image.data.0.resize(image.pages.len() * IMAGE_PAGE, 0);
+                }
+            }
+        };
+        match &self.backing {
+            Backing::Flat(data) => add(0, data),
+            Backing::Sparse(chunks) => {
+                for (index, chunk) in chunks.iter().enumerate() {
+                    if let Some(chunk) = chunk {
+                        add(index * (CHUNK_LEN / IMAGE_PAGE), chunk);
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    /// Replaces the whole contents with a saved image of the same size.
+    pub fn restore(&mut self, image: &MemoryImage) -> StateResult<()> {
+        if image.len != self.len as u64 || image.data.0.len() != image.pages.len() * IMAGE_PAGE {
+            return Err(StateError::Mismatch(format!(
+                "memory of {:#x} bytes, saved {:#x}",
+                self.len, image.len
+            )));
+        }
+        match &mut self.backing {
+            Backing::Flat(data) => data.fill(0),
+            Backing::Sparse(chunks) => chunks.iter_mut().for_each(|chunk| *chunk = None),
+        }
+        for (page, bytes) in image.pages.iter().zip(image.data.0.chunks(IMAGE_PAGE)) {
+            let offset = *page as usize * IMAGE_PAGE;
+            let len = bytes.len().min(self.len.saturating_sub(offset));
+            if !self.load(offset as u64, &bytes[..len]) {
+                return Err(StateError::Format(format!("page {page} out of range")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Granule of [`MemoryImage`].
+const IMAGE_PAGE: usize = 0x1000;
+
+/// A memory's contents as a saved state holds them: the non-zero 4 KiB
+/// pages, back to back.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryImage {
+    len: u64,
+    pages: Vec<u32>,
+    data: Blob,
 }
 
 #[cfg(test)]
@@ -333,6 +397,27 @@ mod tests {
             Some(0x0909_0909_0909_0909)
         );
         assert_eq!(ram.read_bytes(edge, 8).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn images_keep_only_non_zero_pages() {
+        for mut ram in [Memory::sparse_ram(4 * CHUNK_LEN), Memory::ram(0x5800)] {
+            assert!(ram.write(0x1004, AccessSize::Word, 0xAABB_CCDD));
+            assert!(ram.write(0x5000, AccessSize::Byte, 7));
+            let image = ram.image();
+            assert_eq!(image.pages, [1, 5]);
+            let mut other = if ram.len() > 0x5800 {
+                Memory::sparse_ram(4 * CHUNK_LEN)
+            } else {
+                Memory::ram(0x5800)
+            };
+            assert!(other.write(0x3000, AccessSize::Byte, 1));
+            other.restore(&image).unwrap();
+            assert_eq!(other.read(0x1004, AccessSize::Word), Some(0xAABB_CCDD));
+            assert_eq!(other.read(0x5000, AccessSize::Byte), Some(7));
+            assert_eq!(other.read(0x3000, AccessSize::Byte), Some(0), "cleared");
+            assert!(Memory::ram(0x1000).restore(&image).is_err());
+        }
     }
 
     #[test]

@@ -72,6 +72,16 @@ impl UartSink {
         std::mem::take(&mut self.bytes)
     }
 
+    /// Everything written so far, without taking it.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Replaces the output so far, when a saved machine is loaded.
+    pub fn replace(&mut self, bytes: Vec<u8>) {
+        self.bytes = bytes;
+    }
+
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
@@ -104,6 +114,13 @@ pub type SharedSink = Arc<Mutex<UartSink>>;
 pub trait SerialPeer: Send + std::fmt::Debug {
     fn receive(&mut self, byte: u8) -> Vec<u8>;
     fn reset(&mut self) {}
+    /// State kept between bytes, for a saved machine.
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> novem_core::StateResult<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -261,6 +278,45 @@ impl UsioUart {
 }
 
 impl Device for UsioUart {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        let peer = match &self.peer {
+            Some(peer) => peer.save_state()?,
+            None => Vec::new(),
+        };
+        novem_core::state::encode(&(
+            [self.smr, self.scr, self.escr, self.ssr],
+            [self.bgr, self.fcr, self.fbyte],
+            &self.rx,
+            &self.tx,
+            self.tx_done_at,
+            self.now,
+            self.fdrq,
+            novem_core::state::Blob(peer),
+        ))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let bytes: [u8; 4];
+        let halves: [u16; 3];
+        let saved_peer: novem_core::state::Blob;
+        (
+            bytes,
+            halves,
+            self.rx,
+            self.tx,
+            self.tx_done_at,
+            self.now,
+            self.fdrq,
+            saved_peer,
+        ) = novem_core::state::decode(state)?;
+        [self.smr, self.scr, self.escr, self.ssr] = bytes;
+        [self.bgr, self.fcr, self.fbyte] = halves;
+        match &mut self.peer {
+            Some(peer) => peer.load_state(&saved_peer.0),
+            None => Ok(()),
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

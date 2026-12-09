@@ -74,7 +74,7 @@ const CMD_PROGRAM: u32 = 0x2100;
 const CMD_READ: u32 = 0x2200;
 
 /// A command waiting for `run_dma`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Command {
     reg0: u32,
     row: u32,
@@ -306,6 +306,16 @@ impl NandDmaWindow {
 }
 
 impl Device for NandDmaWindow {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::state::encode(&self.window.load(Ordering::Relaxed))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        self.window
+            .store(novem_core::state::decode(state)?, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         "nand-dma-window"
     }
@@ -331,6 +341,21 @@ impl Device for NandDmaWindow {
 }
 
 impl Device for NandController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::state::encode(&(
+            novem_core::state::Blob(self.array.save_overlay()),
+            &self.regs,
+            &self.pending,
+            &self.status,
+        ))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let overlay: novem_core::state::Blob;
+        (overlay, self.regs, self.pending, self.status) = novem_core::state::decode(state)?;
+        self.array.load_overlay(&overlay.0)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

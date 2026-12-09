@@ -16,14 +16,14 @@
 ///
 /// Both hinges click into place once: the swing when flat out, the turn at
 /// 0° (swung out, that faces the user), with 90° more travel past it.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Monitor {
     swing: f32,
     turn: f32,
 }
 
 /// Where the screen points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Facing {
     /// Closed with the screen against the body.
     Body,

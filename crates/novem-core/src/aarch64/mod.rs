@@ -16,6 +16,7 @@ mod fp;
 mod jit;
 mod mmu;
 mod neon;
+mod saved;
 mod simd;
 mod spin;
 mod sysreg;
@@ -121,7 +122,7 @@ impl ExceptionKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Exclusive {
     addr: u64,
     size: AccessSize,
@@ -1592,6 +1593,14 @@ impl Cpu for Aarch64 {
         self.reset_state();
         self.set_exception_level(el);
         self.pc = entry;
+    }
+
+    fn save_state(&self) -> crate::state::StateResult<Vec<u8>> {
+        self.save()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> crate::state::StateResult<()> {
+        self.load(state)
     }
 
     fn describe(&self) -> String {

@@ -69,6 +69,14 @@ impl RegisterFile {
 }
 
 impl Device for RegisterFile {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: values)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => values)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

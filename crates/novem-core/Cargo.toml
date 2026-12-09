@@ -15,7 +15,9 @@ cranelift-frontend.workspace = true
 cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
+postcard.workspace = true
 region.workspace = true
+serde.workspace = true
 wasmtime-internal-jit-icache-coherence.workspace = true
 thiserror.workspace = true
 

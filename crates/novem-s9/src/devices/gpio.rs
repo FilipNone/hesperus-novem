@@ -22,7 +22,7 @@ use novem_core::bus::AccessSize;
 use novem_core::device::Device;
 
 /// Levels driven onto pins from outside the SoC, by global pin number.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PinInputs {
     levels: BTreeMap<u32, bool>,
 }
@@ -69,6 +69,14 @@ impl GpioBlock {
 }
 
 impl Device for GpioBlock {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: latch, regs)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => latch, regs)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

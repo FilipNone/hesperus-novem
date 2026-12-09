@@ -130,6 +130,28 @@ impl IrqLines {
         self.levels[word].load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Levels, pending edges and the changed-word mask, for a saved state.
+    pub fn snapshot(&self) -> (Vec<u64>, Vec<u64>, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.levels.iter().map(|word| word.load(Relaxed)).collect(),
+            self.edges.iter().map(|word| word.load(Relaxed)).collect(),
+            self.dirty.load(Relaxed),
+        )
+    }
+
+    /// Puts back what [`IrqLines::snapshot`] returned.
+    pub fn restore(&self, levels: &[u64], edges: &[u64], dirty: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (word, value) in self.levels.iter().zip(levels) {
+            word.store(*value, Relaxed);
+        }
+        for (word, value) in self.edges.iter().zip(edges) {
+            word.store(*value, Relaxed);
+        }
+        self.dirty.store(dirty, Relaxed);
+    }
+
     /// Takes and clears the pending edges of the 64 lines in `word`.
     pub fn take_edges_word(&self, word: usize) -> u64 {
         self.edges[word].swap(0, std::sync::atomic::Ordering::Relaxed)

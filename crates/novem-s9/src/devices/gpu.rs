@@ -46,6 +46,13 @@ pub trait VgPipe: Send + std::fmt::Debug {
     fn state(&mut self, index: usize, value: u32, states: &[u32], memory: &mut GpuMemory<'_>);
     /// Path data streamed by a DATA command.
     fn data(&mut self, data: &[u8], states: &[u32], memory: &mut GpuMemory<'_>);
+    /// State kept between commands, for a saved machine.
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> novem_core::StateResult<()> {
+        Ok(())
+    }
 }
 
 /// A pipe that only keeps state.
@@ -428,6 +435,23 @@ impl Gc355 {
 }
 
 impl Device for Gc355 {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::state::encode(&(
+            &self.regs,
+            &self.pending,
+            &self.states,
+            novem_core::state::Blob(self.pipe.save_state()?),
+            &self.submits,
+        ))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let pipe: novem_core::state::Blob;
+        (self.regs, self.pending, self.states, pipe, self.submits) =
+            novem_core::state::decode(state)?;
+        self.pipe.load_state(&pipe.0)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

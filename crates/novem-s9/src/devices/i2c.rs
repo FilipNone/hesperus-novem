@@ -60,6 +60,13 @@ pub trait I2cSlave: Send {
     fn read(&mut self, len: usize) -> Option<Vec<u8>>;
     /// The master released the bus.
     fn stop(&mut self) {}
+    /// State kept between transfers, for a saved machine.
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> novem_core::StateResult<()> {
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for dyn I2cSlave {
@@ -68,7 +75,7 @@ impl std::fmt::Debug for dyn I2cSlave {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Transfer {
     address: u16,
     read: bool,
@@ -233,6 +240,54 @@ impl I2cController {
 }
 
 impl Device for I2cController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        let slaves: Vec<novem_core::state::Blob> = self
+            .slaves
+            .iter()
+            .map(|(_, slave)| slave.save_state().map(novem_core::state::Blob))
+            .collect::<Result<_, _>>()?;
+        let other: &[u32] = &self.other;
+        novem_core::state::encode(&(
+            self.cr,
+            self.ar,
+            self.isr,
+            self.imr,
+            self.tsr,
+            other,
+            &self.tx,
+            &self.rx,
+            &self.transfer,
+            self.now,
+            slaves,
+        ))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let other: Vec<u32>;
+        let slaves: Vec<novem_core::state::Blob>;
+        (
+            self.cr,
+            self.ar,
+            self.isr,
+            self.imr,
+            self.tsr,
+            other,
+            self.tx,
+            self.rx,
+            self.transfer,
+            self.now,
+            slaves,
+        ) = novem_core::state::decode(state)?;
+        if other.len() != self.other.len() || slaves.len() != self.slaves.len() {
+            return Err(novem_core::StateError::Mismatch(self.name.clone()));
+        }
+        self.other.copy_from_slice(&other);
+        for ((_, slave), saved) in self.slaves.iter_mut().zip(&slaves) {
+            slave.load_state(&saved.0)?;
+        }
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

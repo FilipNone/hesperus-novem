@@ -81,7 +81,19 @@ impl Button {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, serde::Serialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum ShutterStage {
     #[default]
     Released,
@@ -99,7 +111,9 @@ pub enum Dial {
 
 /// Mode dial positions as listed in the spec sheet. The physical order on the
 /// dial still needs checking against photos of the body.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum ModeDial {
     #[default]
     IntelligentAuto,
@@ -191,7 +205,7 @@ pub enum InputEvent {
     Monitor(Monitor),
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InputState {
     pressed: u32,
     pub shutter: ShutterStage,

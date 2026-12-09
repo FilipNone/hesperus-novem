@@ -78,6 +78,12 @@ Time also goes faster when nothing happens:
 
 On a Ryzen 9 5900X the time zone prompt appears about 10 seconds after power-on, under one emulated second in. The boot itself is the slowest part, at about a tenth of real time. Live view runs at about 2.1 times real time, and stretches where the application draws many screens on the GPU at about 0.4 times.
 
+### Saved states
+
+`Machine::save_state` writes the whole machine to bytes: every core's registers, the RAM pages that aren't zero, each device's registers, the NAND pages written since power-on, the pins and the input state. `Machine::load_state` reads them back into a machine booted from the same image. Translated code and the TLBs aren't saved; they fill again. A state at live view is about 140 MB and loads in a tenth of a second, and a run continued from it ends in the same registers and LCD as one that never stopped.
+
+The CLI saves with `--save-state FILE` at the end of a run, or at `N:save` items in `--input`, and carries on with `--load-state FILE`. Instruction counts in `--instructions` and `--input` count from power-on, so a script can start from a state partway through it. States hold firmware memory, so keep them under `private/`.
+
 Switches for checking the translator against the interpreter: `NOVEM_NO_JIT` turns it off, `NOVEM_JIT_SYNC` translates each block before going on, `NOVEM_NO_SPIN_SKIP` runs idle loops instruction by instruction, `NOVEM_STATE_TRACE=N` prints a hash of every core's registers each N instructions of `novem run`, and `NOVEM_SPEED=N` prints the speed each N instructions.
 
 ## Adding hardware

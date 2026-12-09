@@ -99,6 +99,14 @@ impl Exiu {
 }
 
 impl Device for Exiu {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: mask, status, level, edge, last, driven)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => mask, status, level, edge, last, driven)
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

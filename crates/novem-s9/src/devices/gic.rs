@@ -20,7 +20,7 @@ const SPURIOUS: u64 = 1023;
 const PIDR2_GICV3: u64 = 0x30;
 const IIDR: u64 = 0x0200_143B;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Interrupt {
     pending: bool,
     active: bool,
@@ -36,7 +36,7 @@ struct Interrupt {
     edge: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct CpuState {
     affinity: u64,
     private: Vec<Interrupt>,
@@ -752,6 +752,27 @@ fn private_config(cpu: &CpuState, base: usize) -> u64 {
 }
 
 impl Device for Gic {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: cpus, spi, irouter, dist_ctlr, dist_typer, any_pending, taken, non_secure)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        (
+            self.cpus,
+            self.spi,
+            self.irouter,
+            self.dist_ctlr,
+            self.dist_typer,
+            self.any_pending,
+            self.taken,
+            self.non_secure,
+        ) = novem_core::state::decode(state)?;
+        self.pending_cache
+            .iter_mut()
+            .for_each(|cached| *cached = None);
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

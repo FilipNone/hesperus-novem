@@ -58,7 +58,7 @@ pub const TRAINING_PARTITION_SECTORS: u32 = 0x100;
 const MARKER_LEN: usize = 2;
 
 /// One page as the controller reads it back.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Page {
     pub data: Vec<u8>,
     pub meta: [u8; META_SIZE],
@@ -225,6 +225,24 @@ impl NandArray {
         }
         page.programmed = true;
         self.written.insert(row, page);
+    }
+
+    /// Pages programmed and blocks erased since power-on, for a saved
+    /// machine. The image itself isn't included.
+    pub fn save_overlay(&self) -> Vec<u8> {
+        let mut written: Vec<(&u32, &Page)> = self.written.iter().collect();
+        written.sort_unstable_by_key(|(row, _)| **row);
+        let mut erased: Vec<u32> = self.erased.iter().copied().collect();
+        erased.sort_unstable();
+        novem_core::state::encode(&(written, erased)).unwrap_or_default()
+    }
+
+    /// Restores [`NandArray::save_overlay`] over the same image.
+    pub fn load_overlay(&mut self, bytes: &[u8]) -> novem_core::StateResult<()> {
+        let (written, erased): (Vec<(u32, Page)>, Vec<u32>) = novem_core::state::decode(bytes)?;
+        self.written = written.into_iter().collect();
+        self.erased = erased.into_iter().collect();
+        Ok(())
     }
 
     pub fn erase(&mut self, block: u32) {

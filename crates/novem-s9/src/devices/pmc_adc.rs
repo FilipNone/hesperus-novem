@@ -102,6 +102,21 @@ impl PmcAdc {
 }
 
 impl Device for PmcAdc {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        let registers: &[u32] = &self.registers;
+        novem_core::state::encode(&(registers, self.inputs, self.now, self.done_at))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let registers: Vec<u32>;
+        (registers, self.inputs, self.now, self.done_at) = novem_core::state::decode(state)?;
+        if registers.len() != self.registers.len() {
+            return Err(novem_core::StateError::Mismatch(self.name.clone()));
+        }
+        self.registers.copy_from_slice(&registers);
+        Ok(())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }

@@ -101,6 +101,29 @@ impl<E> Scheduler<E> {
             .map(|Reverse(entry)| (entry.at, entry.event))
     }
 
+    /// Pending events in firing order, for a saved state.
+    pub fn pending(&self) -> Vec<(Cycles, &E)> {
+        let mut entries: Vec<&Entry<E>> = self.queue.iter().map(|Reverse(entry)| entry).collect();
+        entries.sort_unstable_by_key(|entry| (entry.at, entry.seq));
+        entries
+            .into_iter()
+            .map(|entry| (entry.at, &entry.event))
+            .collect()
+    }
+
+    /// A scheduler at `now` with `events` pending, in the order
+    /// [`Scheduler::pending`] lists them.
+    pub fn restored(now: Cycles, events: impl IntoIterator<Item = (Cycles, E)>) -> Self {
+        let mut scheduler = Self {
+            now,
+            ..Self::default()
+        };
+        for (at, event) in events {
+            scheduler.schedule_at(at, event);
+        }
+        scheduler
+    }
+
     pub fn cancel_where(&mut self, mut predicate: impl FnMut(&E) -> bool) -> usize {
         let before = self.queue.len();
         self.queue.retain(|Reverse(entry)| !predicate(&entry.event));

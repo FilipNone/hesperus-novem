@@ -3,6 +3,7 @@
 
 use crate::bus::{Bus, BusError};
 use crate::sched::Cycles;
+use crate::state::{StateError, StateResult};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum CpuFault {
@@ -83,5 +84,15 @@ pub trait Cpu: Send + std::fmt::Debug {
     fn start_at(&mut self, bus: &mut Bus, entry: u64, el: u8) {
         self.reset(bus);
         let _ = (entry, el);
+    }
+    /// The core's architectural state for a saved machine, taken between
+    /// slices.
+    fn save_state(&self) -> StateResult<Vec<u8>> {
+        Err(StateError::Unsupported(self.name().to_owned()))
+    }
+    /// Restores [`Cpu::save_state`]. Caches built from memory, such as
+    /// translated code, start again.
+    fn load_state(&mut self, _state: &[u8]) -> StateResult<()> {
+        Err(StateError::Unsupported(self.name().to_owned()))
     }
 }

@@ -4,9 +4,10 @@
 use std::sync::{Arc, Mutex};
 
 use novem_core::irq::{IrqLines, SharedIrqLines};
+use novem_core::state::Blob;
 use novem_core::{
-    Aarch64, Aarch64Config, Bus, Cpu, CpuFault, Cycles, Framebuffer, Memory, RegionInfo, Scheduler,
-    StubDevice, UnmappedPolicy,
+    Aarch64, Aarch64Config, Bus, BusState, Cpu, CpuFault, Cycles, Framebuffer, Memory, RegionInfo,
+    Scheduler, StateError, StubDevice, UnmappedPolicy,
 };
 
 use crate::boot::{self, BootError, BootOptions, LOADER2_LOAD, LoadedImage};
@@ -359,9 +360,37 @@ pub struct Status {
     pub unmapped_accesses: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Event {
     VBlank,
+}
+
+/// First bytes of a saved state; the last one is the format version.
+const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x01";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedCore {
+    running: bool,
+    starts_running: bool,
+    entry: Option<(u64, u8)>,
+    cpu: Blob,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedMachine {
+    cpu_hz: u64,
+    now: Cycles,
+    events: Vec<(Cycles, Event)>,
+    frames: u64,
+    halted: Option<String>,
+    input: InputState,
+    pin_changes: Vec<(Cycles, u32, bool)>,
+    cores: Vec<SavedCore>,
+    irq: (Vec<u64>, Vec<u64>, u64),
+    panel: PanelLines,
+    pins: PinInputs,
+    console: Blob,
+    bus: BusState,
 }
 
 /// Cycles each core runs before the machine moves to the next one.
@@ -1168,6 +1197,100 @@ impl Machine {
         Ok(())
     }
 
+    /// The whole machine as bytes: cores, memory, devices, pins and input.
+    /// Load it into a machine booted from the same image with
+    /// [`Machine::load_state`] to carry on from the same instruction.
+    pub fn save_state(&self) -> Result<Vec<u8>, StateError> {
+        let cores = self
+            .cores
+            .iter()
+            .map(|core| {
+                Ok(SavedCore {
+                    running: core.running,
+                    starts_running: core.starts_running,
+                    entry: core.entry,
+                    cpu: Blob(core.cpu.save_state()?),
+                })
+            })
+            .collect::<Result<Vec<_>, StateError>>()?;
+        let (levels, edges, dirty) = self.lines.snapshot();
+        let lock = |what: &str| StateError::Format(format!("{what} lock poisoned"));
+        let saved = SavedMachine {
+            cpu_hz: self.config.cpu_hz,
+            now: self.scheduler.now(),
+            events: self
+                .scheduler
+                .pending()
+                .into_iter()
+                .map(|(at, event)| (at, *event))
+                .collect(),
+            frames: self.frames,
+            halted: self.halted.clone(),
+            input: self.input.clone(),
+            pin_changes: self.pin_changes.iter().copied().collect(),
+            cores,
+            irq: (levels, edges, dirty),
+            panel: self.panel.lock().map_err(|_| lock("panel"))?.clone(),
+            pins: self.pins.lock().map_err(|_| lock("pins"))?.clone(),
+            console: Blob(
+                self.console
+                    .lock()
+                    .map_err(|_| lock("console"))?
+                    .bytes()
+                    .to_vec(),
+            ),
+            bus: self.bus.save_state()?,
+        };
+        let mut out = STATE_MAGIC.to_vec();
+        out.extend(novem_core::state::encode(&saved)?);
+        Ok(out)
+    }
+
+    /// Restores [`Machine::save_state`]. The machine has to be built and
+    /// booted the same way as the one that saved, so the same devices sit
+    /// at the same addresses; the state then replaces everything they hold.
+    pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
+        let body = bytes
+            .strip_prefix(STATE_MAGIC.as_slice())
+            .ok_or_else(|| StateError::Format("not a Hesperus Novem state".into()))?;
+        let saved: SavedMachine = novem_core::state::decode(body)?;
+        if saved.cpu_hz != self.config.cpu_hz || saved.cores.len() != self.cores.len() {
+            return Err(StateError::Mismatch(format!(
+                "saved {} cores at {} Hz, this machine has {} at {} Hz",
+                saved.cores.len(),
+                saved.cpu_hz,
+                self.cores.len(),
+                self.config.cpu_hz
+            )));
+        }
+        self.bus.load_state(&saved.bus)?;
+        for (core, state) in self.cores.iter_mut().zip(&saved.cores) {
+            core.cpu.load_state(&state.cpu.0)?;
+            core.running = state.running;
+            core.starts_running = state.starts_running;
+            core.entry = state.entry;
+        }
+        self.scheduler = Scheduler::restored(saved.now, saved.events);
+        self.frames = saved.frames;
+        self.halted = saved.halted;
+        self.input = saved.input;
+        self.pin_changes = saved.pin_changes.into_iter().collect();
+        let (levels, edges, dirty) = &saved.irq;
+        self.lines.restore(levels, edges, *dirty);
+        if let Ok(mut panel) = self.panel.lock() {
+            *panel = saved.panel;
+        }
+        if let Ok(mut pins) = self.pins.lock() {
+            *pins = saved.pins;
+        }
+        if let Ok(mut console) = self.console.lock() {
+            console.replace(saved.console.0);
+        }
+        self.core_control.take_releases();
+        self.core_control.take_chip_reset();
+        Ok(())
+    }
+
     /// Reads memory through the bus, for bring-up diagnostics.
     pub fn dump_memory(&mut self, addr: u64, len: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(len);
@@ -1659,6 +1782,26 @@ mod tests {
         m.send(InputEvent::Power(false));
         m.send(InputEvent::Power(true));
         assert!(m.run_frame().is_err(), "power cycle clears the halt");
+    }
+
+    #[test]
+    fn saved_state_loads_into_a_fresh_machine() {
+        let mut machine = Machine::default();
+        machine.send(InputEvent::Power(true));
+        machine.send(InputEvent::Press(Button::QuickMenu));
+        machine.run_frame().unwrap();
+        machine
+            .bus_mut()
+            .write_u32(DRAM_BASE + 0x100, 0xCAFE)
+            .unwrap();
+        let bytes = machine.save_state().unwrap();
+
+        let mut other = Machine::default();
+        other.load_state(&bytes).unwrap();
+        assert!(other.input().is_pressed(Button::QuickMenu));
+        assert_eq!(other.status().frames, 1);
+        assert_eq!(other.bus_mut().read_u32(DRAM_BASE + 0x100).unwrap(), 0xCAFE);
+        assert!(other.load_state(&bytes[1..]).is_err());
     }
 
     #[test]

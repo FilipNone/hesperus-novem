@@ -87,6 +87,14 @@ impl ResetController {
 }
 
 impl Device for ResetController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        self.regs.save_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        self.regs.load_state(state)
+    }
+
     fn name(&self) -> &str {
         "reset-ctl"
     }

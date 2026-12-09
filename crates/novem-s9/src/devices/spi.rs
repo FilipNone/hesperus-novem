@@ -36,6 +36,13 @@ const FIFO_LEN: usize = 128;
 pub trait SpiSlave: Send {
     /// Takes one frame of `bits` bits and returns the frame shifted back.
     fn exchange(&mut self, bits: u32, word: u32) -> u32;
+    /// State kept between frames, for a saved machine.
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+    fn load_state(&mut self, _state: &[u8]) -> novem_core::StateResult<()> {
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for dyn SpiSlave {
@@ -72,6 +79,23 @@ impl SpiController {
 }
 
 impl Device for SpiController {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        let slave = match &self.slave {
+            Some(slave) => slave.save_state()?,
+            None => Vec::new(),
+        };
+        novem_core::state::encode(&(&self.regs, &self.rx, novem_core::state::Blob(slave)))
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        let slave: novem_core::state::Blob;
+        (self.regs, self.rx, slave) = novem_core::state::decode(state)?;
+        match &mut self.slave {
+            Some(device) => device.load_state(&slave.0),
+            None => Ok(()),
+        }
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -155,6 +179,14 @@ impl SambaZ {
 }
 
 impl SpiSlave for SambaZ {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: frame, index, sum)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => frame, index, sum)
+    }
+
     fn exchange(&mut self, bits: u32, word: u32) -> u32 {
         if bits == 32 {
             self.index = 0;

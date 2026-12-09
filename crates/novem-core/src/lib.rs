@@ -9,13 +9,17 @@ pub mod diag;
 pub mod irq;
 pub mod memory;
 pub mod sched;
+pub mod state;
 pub mod video;
 
 pub use aarch64::{Aarch64, Aarch64Config};
-pub use bus::{AccessKind, AccessSize, Bus, BusError, RegionInfo, UnmappedPolicy, UnmappedRecord};
+pub use bus::{
+    AccessKind, AccessSize, Bus, BusError, BusState, RegionInfo, UnmappedPolicy, UnmappedRecord,
+};
 pub use cpu::{Cpu, CpuFault};
 pub use device::{Device, StubDevice};
 pub use irq::{IccReg, IrqController};
 pub use memory::Memory;
 pub use sched::{Cycles, Scheduler};
+pub use state::{StateError, StateResult};
 pub use video::Framebuffer;

@@ -63,6 +63,14 @@ impl VgRenderer {
 }
 
 impl VgPipe for VgRenderer {
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        novem_core::save_fields!(self: raster, path, draws)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
+        novem_core::load_fields!(self, state => raster, path, draws)
+    }
+
     fn state(&mut self, index: usize, value: u32, _: &[u32], _: &mut GpuMemory<'_>) {
         if index == RASTER {
             for (field, enable) in RASTER_FIELDS {

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::bus::AccessSize;
 use crate::sched::Cycles;
+use crate::state::{StateError, StateResult};
 
 /// System memory as a bus-master device sees it.
 pub trait DmaMemory {
@@ -58,6 +59,16 @@ pub trait Device: Send + std::fmt::Debug {
     fn as_irq_controller(&mut self) -> Option<&mut dyn crate::irq::IrqController> {
         None
     }
+    /// The device's state for a saved machine. Devices that can't save
+    /// make the whole save fail.
+    fn save_state(&self) -> StateResult<Vec<u8>> {
+        Err(StateError::Unsupported(self.name().to_owned()))
+    }
+    /// Restores what [`Device::save_state`] returned, into a device built
+    /// the same way.
+    fn load_state(&mut self, _state: &[u8]) -> StateResult<()> {
+        Err(StateError::Unsupported(self.name().to_owned()))
+    }
 }
 
 /// Placeholder for a peripheral we don't understand yet. Reads return the
@@ -109,6 +120,15 @@ impl Device for StubDevice {
 
     fn reset(&mut self) {
         self.registers.clear();
+    }
+
+    fn save_state(&self) -> StateResult<Vec<u8>> {
+        crate::state::encode(&self.registers)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> StateResult<()> {
+        self.registers = crate::state::decode(state)?;
+        Ok(())
     }
 
     fn hot_reads(&self) -> Vec<(u64, u64)> {
