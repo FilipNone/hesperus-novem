@@ -104,7 +104,23 @@ impl Device for Exiu {
     }
 
     fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
-        novem_core::load_fields!(self, state => mask, status, level, edge, last, driven)
+        (
+            self.mask,
+            self.status,
+            self.level,
+            self.edge,
+            self.last,
+            self.driven,
+        ) = novem_core::state::decode(state)?;
+        if self.last.len() != self.wiring.len() {
+            return Err(novem_core::StateError::Mismatch(format!(
+                "{} has {} wired pins, the state {}",
+                self.name,
+                self.wiring.len(),
+                self.last.len()
+            )));
+        }
+        Ok(())
     }
 
     fn name(&self) -> &str {

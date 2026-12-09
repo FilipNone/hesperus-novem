@@ -18,6 +18,7 @@ pub mod reset;
 pub mod spi;
 pub mod submicon;
 pub mod timer32;
+pub mod touch;
 pub mod uart;
 pub mod vg;
 
@@ -37,5 +38,6 @@ pub use reset::{CoreControl, ResetController, SharedCoreControl};
 pub use spi::{SambaZ, SpiController, SpiSlave};
 pub use submicon::{ClockTime, PanelLines, SharedPanelLines, SystemController};
 pub use timer32::ReloadTimers;
+pub use touch::{SharedTouchLink, TouchLink, TouchPanel};
 pub use uart::{SharedSink, UartSink, UsioUart};
 pub use vg::VgRenderer;

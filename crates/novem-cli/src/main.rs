@@ -85,9 +85,11 @@ enum Command {
         translate: Option<String>,
         /// Input to send while running, as `instructions:event` with the
         /// instruction count in decimal; separate several with commas.
-        /// Events: `press:BUTTON`, `release:BUTTON`, `tap:BUTTON[:INSTRUCTIONS]` and
-        /// `rotate:DIAL:DETENTS`, and `lcd`, which saves the LCD next to
-        /// --lcd. Needs --instructions.
+        /// Events: `press:BUTTON`, `release:BUTTON`, `tap:BUTTON[:INSTRUCTIONS]`,
+        /// `rotate:DIAL:DETENTS`, `mode:POSITION` (iA, P, A, S, M, CV, S&Q,
+        /// C1 to C3), `touch:X:Y` and `untouch` in LCD pixels, `lcd`, which
+        /// saves the LCD next to --lcd, and `save`.
+        /// Needs --instructions.
         #[arg(long)]
         input: Option<String>,
         /// Write the LCD to this PNG file after the run.
@@ -300,6 +302,21 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
                 };
                 events.push((at, Action::Send(InputEvent::Press(button(name)?))));
                 events.push((at + held, Action::Send(InputEvent::Release(button(name)?))));
+            }
+            ["touch", x, y] => events.push((
+                at,
+                Action::Send(InputEvent::Touch {
+                    x: x.parse().context("--input touch x")?,
+                    y: y.parse().context("--input touch y")?,
+                }),
+            )),
+            ["untouch"] => events.push((at, Action::Send(InputEvent::TouchRelease))),
+            ["mode", name] => {
+                let position = novem_s9::ModeDial::ALL
+                    .into_iter()
+                    .find(|mode| mode.short().eq_ignore_ascii_case(name))
+                    .with_context(|| format!("unknown mode dial position {name}"))?;
+                events.push((at, Action::Send(InputEvent::ModeDial(position))));
             }
             ["rotate", dial, detents] => {
                 let dial = match *dial {

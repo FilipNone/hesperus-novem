@@ -16,8 +16,8 @@ use crate::devices::{
     Apu, ApuWindow, CoreControl, DisplayController, DmaWindow, Gic, GpioBlock, I2cController,
     NandController, NandDmaWindow, PanelLines, PinInputs, PmcAdc, Pro, RegisterFile, ReloadTimers,
     Requester, ResetController, Rule, SambaZ, SharedCoreControl, SharedPanelLines, SharedPinInputs,
-    SharedSink, SpiController, SpiSlave, SystemController, SystemCounter, UartSink, UsioUart,
-    requester_value,
+    SharedSink, SharedTouchLink, SpiController, SpiSlave, SystemController, SystemCounter,
+    TouchPanel, UartSink, UsioUart, requester_value,
 };
 use crate::ftl::NandArray;
 use crate::spec;
@@ -81,8 +81,12 @@ pub const PINCTRL_BASE: u64 = 0x0d15_1000;
 pub const PINCTRL_LEN: u64 = 0x1000;
 pub const PMC_PINCTRL_BASE: u64 = 0x0dff_b000;
 pub const PMC_PINCTRL_LEN: u64 = 0x1000;
+/// The always-on pin controller's interrupt unit, the `exiu` window of
+/// `pinctrl@dffb000` in Linux's device tree, whose 16 inputs raise SPI 364
+/// onwards. The application numbers them 0 to 15.
 pub const PMC_EXIU_BASE: u64 = 0x0dff_3000;
 pub const PMC_EXIU_LEN: u64 = 0x1000;
+pub const PMC_EXIU_IRQ: u32 = 32 + 364;
 /// SD host controller and the Cadence NAND controller with its DMA block.
 pub const SDHCI_BASE: u64 = 0x1983_0000;
 pub const SDHCI_LEN: u64 = 0x4000;
@@ -237,8 +241,11 @@ pub const I2C_FIRST_IRQ: u32 = 268;
 /// - Pin 2 (the application's GPIO 2) high: the key scan at 0x11CACB3B0
 ///   treats it low for over a second as a fault and raises message 0x4A.
 pub const CAMERA_PIN_LEVELS: &[(u32, bool)] = &[
+    (TOUCH_INT_PIN, true),
     (2, true),
     (CONTROL_DIAL_PULSE_PIN, true),
+    (FRONT_DIAL_A_PIN, true),
+    (FRONT_DIAL_B_PIN, true),
     (SHUTTER_HALF_PIN, true),
     (SHUTTER_FULL_PIN, true),
     (VIDEO_REC_PIN, true),
@@ -264,6 +271,19 @@ pub const EXIU_IRQ: u32 = 91;
 pub const CONTROL_DIAL_EXIU_INPUT: u32 = 8;
 pub const CONTROL_DIAL_PULSE_PIN: u32 = 141;
 pub const CONTROL_DIAL_DIRECTION_PIN: u32 = 198;
+/// The front dial, a quadrature encoder on pins 124 (A) and 199 (B). Both
+/// handlers read both pins and add or take one per edge (0x11CAC9E40):
+/// the one on interrupt 100, main EXIU input 9, counts up when A and B
+/// differ, the one on interrupt 411, always-on EXIU input 15, when they
+/// match. The menus turn one page per count, so a detent is one edge.
+pub const FRONT_DIAL_A_PIN: u32 = 124;
+pub const FRONT_DIAL_B_PIN: u32 = 199;
+pub const FRONT_DIAL_A_EXIU_INPUT: u32 = 9;
+pub const FRONT_DIAL_B_EXIU_INPUT: u32 = 15;
+/// The touch panel's controller: I2C channel 2, interrupt on pin 0.
+pub const TOUCH_I2C_CHANNEL: usize = 2;
+pub const TOUCH_INT_PIN: u32 = 0;
+pub const TOUCH_EXIU_INPUT: u32 = 0;
 /// SPI controllers, per Linux's device tree. SambaZ sits on channel 1.
 pub const SPI_BASES: [u64; 3] = [0x0f00_0000, 0x0f00_1000, 0x0f00_2000];
 pub const SPI_LEN: u64 = 0x1000;
@@ -430,6 +450,8 @@ pub struct Machine {
     core_control: SharedCoreControl,
     panel: SharedPanelLines,
     pins: SharedPinInputs,
+    /// Touches the panel's controller hasn't reported yet.
+    touch: SharedTouchLink,
     /// Pin levels to drive later, as (cycle, pin, high): dial detents.
     pin_changes: std::collections::VecDeque<(Cycles, u32, bool)>,
     /// How far the current run goes; idle skips stop there.
@@ -511,6 +533,7 @@ struct Wiring<'a> {
     core_control: &'a SharedCoreControl,
     panel: &'a SharedPanelLines,
     pins: &'a SharedPinInputs,
+    touch: &'a SharedTouchLink,
     cpu_hz: u64,
 }
 
@@ -522,6 +545,7 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         core_control,
         panel,
         pins,
+        touch,
         cpu_hz,
     } = wiring;
     bus.map_memory("dram", DRAM_BASE, Memory::sparse_ram(DRAM_SIZE as usize))
@@ -717,13 +741,32 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         EXIU_LEN,
         Box::new(crate::devices::Exiu::new(
             "exiu",
-            vec![(CONTROL_DIAL_EXIU_INPUT, CONTROL_DIAL_PULSE_PIN)],
+            vec![
+                (CONTROL_DIAL_EXIU_INPUT, CONTROL_DIAL_PULSE_PIN),
+                (FRONT_DIAL_A_EXIU_INPUT, FRONT_DIAL_A_PIN),
+            ],
             pins.clone(),
             lines.clone(),
             EXIU_IRQ,
         )),
     )
     .expect("exiu");
+    bus.map_device(
+        "pmc-exiu",
+        PMC_EXIU_BASE,
+        PMC_EXIU_LEN,
+        Box::new(crate::devices::Exiu::new(
+            "pmc-exiu",
+            vec![
+                (TOUCH_EXIU_INPUT, TOUCH_INT_PIN),
+                (FRONT_DIAL_B_EXIU_INPUT, FRONT_DIAL_B_PIN),
+            ],
+            pins.clone(),
+            lines.clone(),
+            PMC_EXIU_IRQ,
+        )),
+    )
+    .expect("pmc-exiu");
     for (channel, base) in SPI_BASES.into_iter().enumerate() {
         let name = format!("spi{channel}");
         let slave: Option<Box<dyn SpiSlave>> = match channel {
@@ -740,8 +783,14 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
     }
     for (channel, base) in I2C_BASES.into_iter().enumerate() {
         let name = format!("i2c{channel}");
-        let controller =
+        let mut controller =
             I2cController::new(name.clone(), lines.clone(), I2C_FIRST_IRQ + channel as u32);
+        if channel == TOUCH_I2C_CHANNEL {
+            controller = controller.with_slave(
+                crate::devices::touch::TOUCH_ADDRESS,
+                Box::new(TouchPanel::new(touch.clone(), pins.clone(), TOUCH_INT_PIN)),
+            );
+        }
         bus.map_device(name, base, I2C_LEN, Box::new(controller))
             .expect("i2c");
     }
@@ -768,7 +817,6 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
     for (name, base, len) in [
         ("reset", RESET_BASE, RESET_LEN),
         ("reset2", RESET2_BASE, RESET2_LEN),
-        ("pmc-exiu", PMC_EXIU_BASE, PMC_EXIU_LEN),
         ("sdhci", SDHCI_BASE, SDHCI_LEN),
         ("nand", NAND_BASE, NAND_LEN),
         ("sdma", SDMA_BASE, SDMA_LEN),
@@ -789,6 +837,7 @@ impl Machine {
         let core_control = CoreControl::new();
         let panel: SharedPanelLines = Arc::new(Mutex::new(PanelLines::default()));
         let pins: SharedPinInputs = Arc::new(Mutex::new(PinInputs::default()));
+        let touch = SharedTouchLink::default();
         map_hardware(
             &mut bus,
             Wiring {
@@ -798,6 +847,7 @@ impl Machine {
                 core_control: &core_control,
                 panel: &panel,
                 pins: &pins,
+                touch: &touch,
                 cpu_hz: config.cpu_hz,
             },
         );
@@ -816,6 +866,7 @@ impl Machine {
             core_control,
             panel,
             pins,
+            touch,
             pin_changes: std::collections::VecDeque::new(),
             horizon: Cycles::MAX,
         }
@@ -1403,12 +1454,25 @@ impl Machine {
             panel.apply(&self.input);
         }
         self.drive_button_pins();
-        if let InputEvent::Rotate {
-            dial: crate::controls::Dial::Control,
-            detents,
-        } = event
-        {
-            self.queue_control_dial(detents);
+        match event {
+            InputEvent::Rotate {
+                dial: crate::controls::Dial::Control,
+                detents,
+            } => self.queue_control_dial(detents),
+            InputEvent::Rotate {
+                dial: crate::controls::Dial::Front,
+                detents,
+            } => self.queue_front_dial(detents),
+            InputEvent::Touch { .. } | InputEvent::TouchRelease => {
+                if let Ok(mut link) = self.touch.lock() {
+                    match event {
+                        InputEvent::Touch { x, y } => link.touch(x, y),
+                        _ => link.release(),
+                    }
+                    crate::devices::touch::drive_int(&link, &self.pins, TOUCH_INT_PIN);
+                }
+            }
+            _ => {}
         }
         if self.input.power && !was_on {
             self.halted = None;
@@ -1465,6 +1529,44 @@ impl Machine {
             self.pin_changes
                 .push_back((at + 2 * ms, CONTROL_DIAL_PULSE_PIN, true));
             at += 10 * ms;
+        }
+    }
+
+    /// The level `pin` will have once the queued changes are done.
+    fn queued_level(&self, pin: u32) -> bool {
+        self.pin_changes
+            .iter()
+            .rev()
+            .find(|&&(_, queued, _)| queued == pin)
+            .map(|&(_, _, high)| high)
+            .or_else(|| self.pins.lock().ok()?.get(pin))
+            .unwrap_or(true)
+    }
+
+    /// Queues one quadrature step per detent on the front dial's pins.
+    /// Positive detents count up, as positive ones on the control dial do.
+    fn queue_front_dial(&mut self, detents: i32) {
+        let ms = self.config.cpu_hz / 1000;
+        let mut at = self
+            .pin_changes
+            .back()
+            .map_or(self.scheduler.now(), |&(due, _, _)| due)
+            + ms;
+        let (mut a, mut b) = (
+            self.queued_level(FRONT_DIAL_A_PIN),
+            self.queued_level(FRONT_DIAL_B_PIN),
+        );
+        for _ in 0..detents.unsigned_abs() {
+            // Counting up, A moves away from B, then B catches up.
+            let move_a = (a == b) == (detents > 0);
+            if move_a {
+                a = !a;
+                self.pin_changes.push_back((at, FRONT_DIAL_A_PIN, a));
+            } else {
+                b = !b;
+                self.pin_changes.push_back((at, FRONT_DIAL_B_PIN, b));
+            }
+            at += 2 * ms;
         }
     }
 
@@ -1723,6 +1825,33 @@ mod tests {
         assert_eq!(level(SHUTTER_HALF_PIN), Some(true));
         assert_eq!(level(VIDEO_REC_PIN), Some(true));
         assert_eq!(level(EXPOSURE_COMP_PIN), Some(true));
+    }
+
+    #[test]
+    fn front_dial_steps_its_pins_in_gray_code() {
+        let mut machine = Machine::default();
+        let steps = |machine: &Machine| -> Vec<(u32, bool)> {
+            machine
+                .pin_changes
+                .iter()
+                .map(|&(_, pin, high)| (pin, high))
+                .collect()
+        };
+        let (a, b) = (FRONT_DIAL_A_PIN, FRONT_DIAL_B_PIN);
+        machine.send(InputEvent::Rotate {
+            dial: crate::controls::Dial::Front,
+            detents: 3,
+        });
+        assert_eq!(steps(&machine), [(a, false), (b, false), (a, true)]);
+        machine.send(InputEvent::Rotate {
+            dial: crate::controls::Dial::Front,
+            detents: -2,
+        });
+        assert_eq!(
+            steps(&machine)[3..],
+            [(a, false), (b, true)],
+            "back the way it came"
+        );
     }
 
     #[test]
