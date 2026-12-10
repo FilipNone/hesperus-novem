@@ -153,11 +153,17 @@ pub const COMPONENTS: &[Component] = &[
     ),
     c(
         "Touch controller",
-        "Part unknown; the firmware only names the panel model, inx2",
+        "On I2C at 0x24, with reports laid out like Cypress TrueTouch ones. Part unknown; the firmware only names the panel model, inx2",
         None,
-        Unknown,
+        Firmware,
     ),
     c("Card slot", "One SD slot, UHS-I/UHS-II", None, Official),
+    c(
+        "Card host",
+        "SDHCI 3.0 host in the SoC with ADMA2, driven by Linux. Card detect is a GPIO",
+        None,
+        Firmware,
+    ),
     c(
         "USB",
         "USB Type-C, 10 Gbps, USB-PD charging and power",
@@ -215,9 +221,9 @@ pub const COMPONENTS: &[Component] = &[
     ),
     c(
         "Power management",
-        "PMIC and charger. Parts unknown",
+        "PMIC and charger: three ICs on I2C, at 0x66, 0x68 and 0x6B. Parts unknown",
         None,
-        Unknown,
+        Firmware,
     ),
     c(
         "Sub-microcontroller",

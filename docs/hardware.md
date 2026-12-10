@@ -22,6 +22,7 @@ Confidence levels: **official** means Panasonic documentation says so; **firmwar
 | Touch | Capacitive touch on the LCD | official |
 | Touch controller | I2C address `0x24` on channel 2; its reports follow Cypress TrueTouch's layout. The firmware names only the panel model, `inx2` | firmware |
 | Card slot | One SD, UHS-I and UHS-II | official |
+| Card host | SDHCI 3.0 host in the SoC with ADMA2, driven by Linux's `sdd.ko`; card detect on a GPIO | firmware |
 | USB | Type-C, 10 Gbps, USB-PD charging and power | official |
 | USB controller | Synopsys DWC3 in the SoC, device mode; Type-C logic on an I3C bus | firmware |
 | HDMI | Type D, 4:2:2 10-bit monitor-through; the transmitter is in the SoC | official / firmware |
