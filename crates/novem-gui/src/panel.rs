@@ -335,10 +335,10 @@ fn card_section(ui: &mut Ui, card: &CardView<'_>, now: f64, asks: &mut Vec<Ask>)
         .on_hover_text(card.root.display().to_string());
     ui.horizontal(|ui| match card.slot {
         Slot::In => {
-            ui.label(RichText::new("● In the camera").small().color(GREEN));
+            ui.label(RichText::new("In the camera").small().color(GREEN));
         }
         Slot::Out => {
-            ui.label(RichText::new("○ Not in the camera").small().weak());
+            ui.label(RichText::new("Not in the camera").small().weak());
         }
         Slot::Swapping => {
             ui.spinner();
