@@ -307,8 +307,9 @@ impl Sdhci {
         let arg = self.get32(ARGUMENT);
         let mode = self.get16(TRANSFER_MODE);
         let data = command & CMD_DATA_PRESENT != 0;
-        if data && mode & MODE_AUTO_CMD23 == MODE_AUTO_CMD23 && mode & MODE_MULTI != 0 {
-            let count = u32::from(self.get16(BLOCK_COUNT));
+        if data && mode & (3 << 2) == MODE_AUTO_CMD23 && mode & MODE_MULTI != 0 {
+            // Auto CMD23 takes its argument from Argument 2, at 0x00.
+            let count = self.get32(SDMA_ADDRESS);
             self.send(23, count);
         }
         let expects_response = command & 3 != 0;
@@ -463,7 +464,7 @@ impl Sdhci {
             };
             value |= u64::from(b) << (8 * byte);
         }
-        if self.buffer.is_empty() && matches!(self.phase, DataPhase::Read { .. }) {
+        if self.buffer.is_empty() && matches!(self.phase, DataPhase::Read { .. }) && !self.dma() {
             self.block_done();
             self.fill_read_buffer();
         }
@@ -545,6 +546,16 @@ impl Sdhci {
             at += len as u64;
         }
         None
+    }
+
+    /// Ends a DMA transfer with an error: a bad descriptor or address, or
+    /// a card that stopped sending.
+    fn dma_failed(&mut self, error: u16) {
+        if error == ERR_ADMA {
+            self.regs[ADMA_ERROR as usize] = 1;
+        }
+        self.phase = DataPhase::Idle;
+        self.raise(0, error);
     }
 
     fn blocks_requested(&self) -> u32 {
@@ -671,9 +682,7 @@ impl Device for Sdhci {
     fn run_dma(&mut self, memory: &mut dyn DmaMemory) {
         self.dma_waiting = false;
         let Some(runs) = self.dma_runs(memory) else {
-            self.regs[ADMA_ERROR as usize] = 1;
-            self.phase = DataPhase::Idle;
-            self.raise(0, ERR_ADMA);
+            self.dma_failed(ERR_ADMA);
             return;
         };
         let reading = matches!(self.phase, DataPhase::Read { .. });
@@ -687,17 +696,24 @@ impl Device for Sdhci {
                         break;
                     }
                     let Some(block) = self.next_card_block() else {
-                        break;
+                        self.dma_failed(ERR_DATA_TIMEOUT);
+                        return;
                     };
                     pending.extend(block);
                     self.block_done();
                 }
                 let take = length.min(pending.len());
-                memory.write(address, &pending[..take]);
+                if !memory.write(address, &pending[..take]) {
+                    self.dma_failed(ERR_ADMA);
+                    return;
+                }
                 pending.drain(..take);
             } else {
                 let mut data = vec![0u8; length];
-                memory.read(address, &mut data);
+                if !memory.read(address, &mut data) {
+                    self.dma_failed(ERR_ADMA);
+                    return;
+                }
                 pending.extend(data);
                 while pending.len() >= size && matches!(self.phase, DataPhase::Write { .. }) {
                     let block: Vec<u8> = pending.drain(..size).collect();
@@ -908,6 +924,33 @@ mod tests {
         host.run_dma(&mut ram);
         assert_eq!(ram.0[0x1000], 0xAA);
         assert_eq!(ram.0[0x31FF], 0xBB);
+    }
+
+    #[test]
+    fn a_descriptor_without_its_valid_bit_is_an_adma_error() {
+        let (mut host, _, _) = host();
+        select(&mut host);
+        let mut ram = Ram(vec![0; 0x1000]);
+        // Attribute 0x20: a transfer descriptor with the valid bit clear.
+        ram.0[0x100..0x108].copy_from_slice(&[0x20, 0, 0, 2, 0, 0x08, 0, 0]);
+        host.write(HOST_CONTROL, AccessSize::Byte, 2 << DMA_SELECT_SHIFT);
+        host.write(ADMA_ADDRESS, AccessSize::Word, 0x100);
+        host.write(BLOCK_SIZE, AccessSize::Half, 512);
+        host.write(
+            TRANSFER_MODE,
+            AccessSize::Half,
+            u64::from(MODE_DMA | MODE_READ),
+        );
+        command(&mut host, 17, 0, 0x3A);
+        host.run_dma(&mut ram);
+        let status = host.read(NORMAL_STATUS, AccessSize::Word);
+        assert_ne!((status >> 16) & u64::from(ERR_ADMA), 0);
+        assert_eq!(host.read(ADMA_ERROR, AccessSize::Byte), 1);
+        assert_eq!(
+            host.read(PRESENT_STATE, AccessSize::Word) & u64::from(PRESENT_DATA_INHIBIT),
+            0,
+            "the data lines are free again"
+        );
     }
 
     #[test]

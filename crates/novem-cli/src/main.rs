@@ -113,7 +113,8 @@ enum Command {
         clock: Option<String>,
         /// Put in an SD card holding this folder's files. Files the camera
         /// writes are copied back into it after the run. A loaded state
-        /// brings back the card it was saved with instead.
+        /// keeps the card it was saved with; one saved with an empty slot
+        /// gets this card after loading.
         #[arg(long)]
         card: Option<PathBuf>,
     },
@@ -1094,6 +1095,13 @@ fn run(
             machine.instructions(),
             started.elapsed().as_secs_f64()
         );
+        // A state saved with an empty slot gets the --card card now.
+        if let Some(folder) = card
+            && !machine.status().card
+        {
+            machine.insert_card(build_card(folder)?);
+            println!("Card in       {}", folder.display());
+        }
     }
     let save_state = |machine: &Machine, path: &Path| -> Result<()> {
         let started = std::time::Instant::now();
