@@ -129,7 +129,18 @@ The application lists four SDRAM PHYs in two power domains, and its factory scre
 1. `loader1`, the 128 KiB at the start of flash, is AArch64 DDR PHY training code that loads at `0x0820_0000`.
 2. The boot table at the start of `program` lists the application at `0x4_0F92_6000`, U-Boot at `0x4_0018_0000`, the gzip kernel at `0x4_0020_0000`, the device tree at `0x4_0129_0000`, the two root file systems at the `slram` addresses, and a glyph table at 0.
 3. U-Boot 2019.07 starts on core 3 at non-secure EL2 (SCR `0x531`, x0 the device tree at `0x4_0129_0000`), after the application sends PSCI CPU_ON for that core. It sets the timer frequency, unzips the kernel to `0x4_0370_0000` and boots it with the device tree. It has no environment storage and no boot delay. It leaves `bootargs` alone but compacts the device tree in place, so the tree in RAM is smaller than the copy in flash.
-4. Linux 4.19.124 starts on one core.
+4. Linux 4.19.124 starts on one core. Its command line has `console=null loglevel=0`, so nothing reaches the serial port; the log has to be read from the `printk` ring in memory.
+
+The application starts core 3 from `0x11CCE6990` on core 2: unless bit 3 of `0x0D15_4044` says core 3 is already out of reset, it issues PSCI CPU_ON (`0x8400_0003`) with U-Boot's entry and the device tree. The SMC goes to loader1's EL3 vectors, which release the core. Linux then tries CPU_ON for cores 1 to 2 itself and gets `-22`, which is expected: they belong to the RTOS.
+
+Things the kernel and its user space rely on that the emulator had wrong at first, in the order they showed up:
+
+- Every synchronous exception from AArch64 has ESR.IL set. Linux matches its BRK hooks on the whole ESR, so without it a `WARN()` (and the clock driver warns about several zero dividers at boot) became a fatal BRK.
+- Permission faults are `0b0011xx` and table-walk aborts `0b0101xx`. With the wrong codes Linux couldn't do copy-on-write and retried a write to a read-only page forever.
+- Linux keeps the ASID in TTBR1 (TCR_EL1.A1 = 1) and uses 16-bit ASIDs, so TLB entries for user pages have to be tagged with TTBR1's ASID. Tagging them with TTBR0's left stale writable entries after `fork()`, and `init` died of heap corruption in its first `syslog()` call.
+- glibc and the Wi-Fi tools contain pointer authentication hints, which are NOPs on the Cortex-A53.
+
+With those, `finit` loads the inter-CPU drivers (`iefwcpuiccdrv`, `iefwcpuicsmdrv`), the EEPROM and USB helpers, and `sdd.ko`, and the RTOS's Linux-side task (`NwabTaskMain`) moves on from the state it waits in for Linux.
 
 `loader1` releases cores 1 and 2 with bit 6 of the reset controller's `0x0D15_4244` and core 3 with bit 8. Cores 0 to 2 start the application at secure EL1 at `0x4_0F92_6000`. The application loads boot table entries 2 to 6 itself, which explains its error messages for failing to load Linux and its second root file system.
 
@@ -147,7 +158,7 @@ The root file system is `slram0`; `slram1` is mounted read-only at `/mnt/rfs2`. 
 
 Wi-Fi is a Qualcomm Atheros QCA9377, run by the qcacld driver over SDIO; the module matches SDIO vendor `0x0271`. The script that brings Wi-Fi up loads the SDHCI driver, which binds only to the host at `0x1983_0000`, so that host is probably the Wi-Fi link and not the card slot. Bluetooth loads AR3K-format firmware for the same chip, and the Bluetooth daemon opens `/dev/ttyUSI0`. Some init scripts still name MediaTek and Broadcom modules that the image doesn't contain; they're left over from older bodies.
 
-The SD card has its own Panasonic driver with two channels, each with UHS-I and UHS-II register windows, exposed as `/dev/sdd0` and `/dev/sdd1`. Panasonic's published device tree has the matching SDHCI 4.0 hosts at `0x1982_0000` and `0x1982_4000`, commented out.
+The SD card has its own Panasonic driver, `sdd.ko`, with two channels, each with UHS-I and UHS-II register windows, exposed as `/dev/sdd0` and `/dev/sdd1`. It doesn't use the device tree: it maps channel 1's UHS-I registers at `0x1982_0000` (`0x254` bytes) and UHS-II registers at `0x1982_8000`, channel 2's at `0x1982_4000` and `0x1982_C000`, plus the debounce block at `0x1BA0_0000`, the clock selector at `0x0D15_2000` and both pin controllers. Panasonic's published device tree has the matching SDHCI 4.0 hosts at `0x1982_0000` and `0x1982_4000`, commented out. The RTOS doesn't touch the card until Linux is up: its card manager (`evm_cardmng.c`) waits for the Linux side before mounting, and the update file is opened as `%c:\%s.BIN` on the RTOS's own FAT layer.
 
 USB is a DWC3 in device mode; the gadget enumerates as `04DA:2372`. A host mode driver and agent exist too.
 
