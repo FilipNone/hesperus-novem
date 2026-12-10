@@ -527,6 +527,8 @@ mod tests {
         assert_eq!(leftovers, 0, "no temporary files");
     }
 
+    // Needs a folder that tells case apart and allows `?` in names.
+    #[cfg(target_os = "linux")]
     #[test]
     fn names_the_card_cant_hold_are_left_out() {
         let dir = tempfile::tempdir().unwrap();
