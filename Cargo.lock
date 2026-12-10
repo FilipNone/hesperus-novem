@@ -2408,7 +2408,7 @@ dependencies = [
 
 [[package]]
 name = "novem-cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "novem-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -2440,7 +2440,7 @@ dependencies = [
 
 [[package]]
 name = "novem-firmware"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "crc32fast",
  "hex",
@@ -2452,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "novem-gui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "clap",
  "eframe",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "novem-s9"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "fatfs",
  "novem-core",
