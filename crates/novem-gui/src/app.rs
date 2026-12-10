@@ -1796,6 +1796,8 @@ mod tests {
 
         let ctx = Context::default();
         let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+        let files = tempfile::tempdir().unwrap();
+        app.storage = Storage::new(Some(files.path().to_owned()));
         app.boot(&Request {
             flash: Some(image),
             ..Request::default()
@@ -1867,7 +1869,8 @@ mod tests {
             wait(&mut app, &mut step, at);
             if let Some(k) = pressed {
                 step(&mut app, vec![key(k, true)]);
-                wait(&mut app, &mut step, at + TAP);
+                let release = app.status().instructions + TAP;
+                wait(&mut app, &mut step, release);
                 step(&mut app, vec![key(k, false)]);
             }
             if !name.is_empty() {
@@ -1875,7 +1878,12 @@ mod tests {
                 let settled = app.status().instructions + SETTLE;
                 wait(&mut app, &mut step, settled);
                 let lit = lcd(&app, name);
-                println!("{name}: {lit} lit pixels");
+                let status = app.status();
+                println!(
+                    "{name}: {lit} lit pixels after {} instructions, {:.2} s",
+                    status.instructions,
+                    status.cycles as f64 / 1e9
+                );
                 assert!(lit > 0, "{name}: the LCD is blank");
             }
         }
@@ -1887,6 +1895,12 @@ mod tests {
             image::ColorType::Rgba8,
         )
         .unwrap();
+
+        // The camera set the card up; its folders come back on shutdown.
+        assert!(app.status().card);
+        let card = app.storage.card_view(true).unwrap().root.to_owned();
+        app.shut_down(0.0);
+        assert!(card.join("PRIVATE").is_dir(), "the camera's folders");
     }
 
     /// Instructions a key stays down, and the wait after it before the LCD
