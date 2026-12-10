@@ -547,8 +547,9 @@ impl Aarch64 {
                             self.poll_due = true;
                             Ok(())
                         }
-                        (2, 0) | (2, 1) | (2, 2) | (2, 4) => Ok(()),
-                        _ => Err(Trap::unimplemented(pc, insn, "pointer auth hint")),
+                        // Every other hint, pointer authentication and BTI
+                        // included, is a NOP on an ARMv8.0 core.
+                        _ => Ok(()),
                     },
                     3 if op1 == 3 => match op2 {
                         2 => {
@@ -619,11 +620,8 @@ impl Aarch64 {
                         ));
                     }
                     match op2 {
-                        2 => self.tlb.invalidate_asid((value >> 48) as u16),
-                        1 | 3 | 5 => {
-                            self.tlb.invalidate_operand(value);
-                            self.tlb.invalidate_asid((value >> 48) as u16);
-                        }
+                        2 => self.tlb.invalidate_asid(self.asid_field(value >> 48)),
+                        1 | 3 | 5 => self.tlb.invalidate_operand(value),
                         _ => self.tlb.invalidate_all(),
                     }
                     Ok(())

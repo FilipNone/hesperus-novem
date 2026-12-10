@@ -186,11 +186,26 @@ impl Aarch64 {
         }
     }
 
-    fn asid(&self, ttbr: u64) -> u16 {
-        if (self.id_aa64mmfr0 >> 16) & 0xFF == 2 {
-            (ttbr >> 48) as u16
+    /// The EL1&0 regime's current ASID. TCR_EL1.A1 picks the TTBR that
+    /// holds it for both halves of the address space, and TCR_EL1.AS its
+    /// width when the core has 16-bit ASIDs.
+    pub(crate) fn current_asid(&self) -> u16 {
+        let tcr = self.tcr[1];
+        let ttbr = if tcr & (1 << 22) != 0 {
+            self.ttbr1[1]
         } else {
-            ((ttbr >> 48) & 0xFF) as u16
+            self.ttbr0[1]
+        };
+        self.asid_field(ttbr >> 48)
+    }
+
+    /// An ASID operand cut to the width in use.
+    pub(crate) fn asid_field(&self, raw: u64) -> u16 {
+        let wide = self.tcr[1] & (1 << 36) != 0 && (self.id_aa64mmfr0 >> 4) & 0xF == 2;
+        if wide {
+            raw as u16
+        } else {
+            (raw & 0xFF) as u16
         }
     }
 
@@ -259,7 +274,7 @@ impl Aarch64 {
                     return Err(self.translation_fault(0, vaddr, access));
                 };
                 let ttbr = self.ttbr0[1];
-                (ttbr, granule, self.asid(ttbr), va0)
+                (ttbr, granule, self.current_asid(), va0)
             } else if in_high {
                 if tcr & (1 << 23) != 0 {
                     return Err(self.translation_fault(0, vaddr, access));
@@ -268,7 +283,7 @@ impl Aarch64 {
                     return Err(self.translation_fault(0, vaddr, access));
                 };
                 let ttbr = self.ttbr1[1];
-                (ttbr, granule, self.asid(ttbr), va1)
+                (ttbr, granule, self.current_asid(), va1)
             } else {
                 return Err(self.translation_fault(0, vaddr, access));
             }
@@ -281,8 +296,9 @@ impl Aarch64 {
             let Some(granule) = self.granule_shift(tcr, false) else {
                 return Err(self.translation_fault(0, vaddr, access));
             };
+            // EL2 and EL3 have no ASIDs.
             let ttbr = self.ttbr0[regime];
-            (ttbr, granule, self.asid(ttbr), va_bits)
+            (ttbr, granule, 0, va_bits)
         };
 
         if !self.no_tlb
@@ -530,6 +546,27 @@ mod tests {
             .unwrap();
         let page = cpu.translate(&mut bus, 0x5ABC, Access::Read, 1).unwrap();
         assert_eq!(page.paddr, 0x4123_4ABC);
+    }
+
+    #[test]
+    fn tcr_a1_takes_the_asid_from_ttbr1() {
+        // 4 KB pages, A1 set, 8-bit ASIDs: user entries carry TTBR1's ASID,
+        // and an ASID-wide TLBI drops them.
+        let (mut cpu, mut bus) = cpu_with_tables(25 | (1 << 22));
+        cpu.ttbr1[1] = 0x0102 << 48;
+        bus.write_u64(0x4000_0000, 0x4000_1000 | 0b11).unwrap();
+        bus.write_u64(0x4000_1000, 0x4000_2000 | 0b11).unwrap();
+        let pte = |page: u64| page | AF | (1 << 11) | (0b01 << 6) | 0b11;
+        bus.write_u64(0x4000_2000, pte(0x4123_4000)).unwrap();
+        let first = cpu.translate(&mut bus, 0x10, Access::Write, 0).unwrap();
+        assert_eq!(first.paddr, 0x4123_4010);
+        assert_eq!(cpu.current_asid(), 0x02);
+
+        bus.write_u64(0x4000_2000, pte(0x4555_5000)).unwrap();
+        let asid = cpu.asid_field(0x0102);
+        cpu.tlb.invalidate_asid(asid);
+        let again = cpu.translate(&mut bus, 0x10, Access::Write, 0).unwrap();
+        assert_eq!(again.paddr, 0x4555_5010, "the old entry is gone");
     }
 
     #[test]

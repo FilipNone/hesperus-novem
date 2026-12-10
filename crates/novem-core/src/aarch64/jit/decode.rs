@@ -647,8 +647,10 @@ fn hint_or_barrier(insn: u32) -> Option<Op> {
         return None;
     }
     match (crn, crm, op2) {
-        // NOP, YIELD, SEV, SEVL and DGH; WFE and WFI sleep, so they stay out.
-        (2, 0, 0 | 1 | 4 | 5 | 6) => Some(Op::Nop),
+        // WFE and WFI sleep, so they stay with the interpreter; every
+        // other hint is a NOP on an ARMv8.0 core.
+        (2, 0, 2 | 3) => None,
+        (2, _, _) => Some(Op::Nop),
         // DSB, DMB and ISB.
         (3, _, 4..=6) => Some(Op::Nop),
         _ => None,

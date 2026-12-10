@@ -358,8 +358,9 @@ impl Aarch64 {
             id_aa64pfr1: 0,
             id_aa64isar0: 0,
             id_aa64isar1: 0,
-            // 48-bit physical addresses, 16-bit ASIDs, 4KB and 64KB granules.
-            id_aa64mmfr0: (2 << 16) | 5,
+            // Cortex-A53's reset value: 40-bit physical addresses, 16-bit
+            // ASIDs, 4 KB and 64 KB granules.
+            id_aa64mmfr0: 0x1122,
             id_aa64mmfr1: 0,
             ctr_el0: 0x0004_0004,
             clidr_el1: 0,
