@@ -168,8 +168,9 @@ mod fsc {
     // Base codes for level 0; `level_base` adds the level.
     pub const TRANSLATION_L0: u64 = 0b000100;
     pub const ACCESS_FLAG_L0: u64 = 0b001000;
-    pub const PERMISSION_L0: u64 = 0b110000;
-    pub const EXTERNAL_L0: u64 = 0b010000;
+    pub const PERMISSION_L0: u64 = 0b001100;
+    /// Synchronous external abort on a translation table walk.
+    pub const EXTERNAL_L0: u64 = 0b010100;
 }
 
 fn level_base(base: u64, level: u8) -> u64 {
@@ -529,5 +530,26 @@ mod tests {
             .unwrap();
         let page = cpu.translate(&mut bus, 0x5ABC, Access::Read, 1).unwrap();
         assert_eq!(page.paddr, 0x4123_4ABC);
+    }
+
+    #[test]
+    fn faults_report_the_architected_status_codes() {
+        let (mut cpu, mut bus) = cpu_with_tables(25);
+        bus.write_u64(0x4000_0000, 0x4000_1000 | 0b11).unwrap();
+        bus.write_u64(0x4000_1000, 0x4000_2000 | 0b11).unwrap();
+        // Read-only at EL1 (AP = 0b10), so a write is a level 3
+        // permission fault: 0b001111.
+        bus.write_u64(0x4000_2000, 0x4123_4000 | AF | (0b10 << 6) | 0b11)
+            .unwrap();
+        let status = |trap: Trap| match trap {
+            Trap::Sync { esr, .. } => esr & 0x3F,
+            other => panic!("{other:?}"),
+        };
+        let write = cpu.translate(&mut bus, 0x10, Access::Write, 1).unwrap_err();
+        assert_eq!(status(write), 0b001111);
+        let missing = cpu
+            .translate(&mut bus, 0x1000, Access::Read, 1)
+            .unwrap_err();
+        assert_eq!(status(missing), 0b000111, "level 3 translation");
     }
 }

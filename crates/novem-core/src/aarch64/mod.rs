@@ -1305,6 +1305,9 @@ impl Aarch64 {
                 if from_lower && (ec == 0x21 || ec == 0x25) {
                     esr &= !(1 << 26);
                 }
+                // IL: every synchronous exception from AArch64 reports a
+                // 32-bit instruction. Linux matches its BRK hooks on it.
+                esr |= 1 << 25;
                 self.take_exception(ExceptionKind::Sync, target, elr, Some(esr), far);
                 Ok(1)
             }

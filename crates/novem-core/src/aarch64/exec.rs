@@ -466,6 +466,18 @@ impl Aarch64 {
                     far: None,
                 })
             }
+            // With EL3 firmware loaded (loader1 on the camera), SMC goes to
+            // it. SCR_EL3.SMD makes SMC undefined below EL3.
+            (0b000, 0b00011) if self.vbar[3] != 0 && self.el < 3 => {
+                if self.scr & (1 << 7) != 0 {
+                    self.undefined_count += 1;
+                    return Err(Trap::undefined());
+                }
+                Err(Trap::Sync {
+                    esr: (0x17 << 26) | imm16,
+                    far: None,
+                })
+            }
             (0b000, 0b00010) | (0b000, 0b00011) => self.psci_call(bus, pc),
             (0b001, 0b00000) => Err(Trap::Sync {
                 esr: (0x3C << 26) | imm16,
