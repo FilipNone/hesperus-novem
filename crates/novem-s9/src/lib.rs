@@ -3,6 +3,7 @@
 
 pub mod boot;
 pub mod card;
+pub mod card_image;
 pub mod controls;
 pub mod devices;
 pub mod fdt;

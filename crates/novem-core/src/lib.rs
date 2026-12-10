@@ -9,6 +9,7 @@ pub mod diag;
 pub mod irq;
 pub mod memory;
 pub mod sched;
+pub mod sd;
 pub mod state;
 pub mod video;
 
