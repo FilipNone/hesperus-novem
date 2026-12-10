@@ -423,7 +423,7 @@ enum Event {
 }
 
 /// First bytes of a saved state; the last one is the format version.
-const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x03";
+const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x04";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedCore {

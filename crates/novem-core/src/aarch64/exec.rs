@@ -466,6 +466,11 @@ impl Aarch64 {
                     far: None,
                 })
             }
+            // HVC and SMC don't exist at EL0.
+            (0b000, 0b00010 | 0b00011) if self.el == 0 => {
+                self.undefined_count += 1;
+                Err(Trap::undefined())
+            }
             // With EL3 firmware loaded (loader1 on the camera), SMC goes to
             // it. SCR_EL3.SMD makes SMC undefined below EL3.
             (0b000, 0b00011) if self.vbar[3] != 0 && self.el < 3 => {
@@ -1349,5 +1354,30 @@ impl Aarch64 {
         };
         self.wr_sf(rd, result, sf);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Aarch64Config;
+
+    #[test]
+    fn hvc_and_smc_are_undefined_at_el0() {
+        let mut bus = Bus::new(crate::UnmappedPolicy::Fault);
+        let mut cpu = Aarch64::new(Aarch64Config::default());
+        cpu.vbar[3] = 0x1000;
+        cpu.el = 0;
+        // HVC #0 and SMC #0.
+        for insn in [0xD400_0002, 0xD400_0003] {
+            let before = cpu.undefined_count();
+            assert!(cpu.execute(&mut bus, insn, 0x8000).is_err());
+            assert_eq!(cpu.undefined_count(), before + 1, "{insn:#x}");
+        }
+        cpu.el = 1;
+        match cpu.execute(&mut bus, 0xD400_0003, 0x8000) {
+            Err(Trap::Sync { esr, .. }) => assert_eq!(esr >> 26, 0x17),
+            other => panic!("SMC at EL1 goes to EL3: {other:?}"),
+        }
     }
 }

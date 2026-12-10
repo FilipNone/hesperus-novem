@@ -99,6 +99,8 @@ pub struct Resizer {
     now: Cycles,
     /// When each input's running job ends.
     done_at: [Option<Cycles>; INPUTS as usize],
+    /// The outputs each running input started.
+    feeds: [u64; INPUTS as usize],
     level: bool,
 }
 
@@ -133,6 +135,7 @@ impl Resizer {
             job_cycles: job_cycles.max(1),
             now: 0,
             done_at: [None; INPUTS as usize],
+            feeds: [0; INPUTS as usize],
             level: false,
         }
     }
@@ -150,10 +153,9 @@ impl Resizer {
         (0..INPUTS).find(|&n| offset == input_trigger(n))
     }
 
-    /// The outputs input `n`'s trigger feeds.
-    fn outputs_of(&self, n: u64) -> Vec<u64> {
-        let mask = self.regs.value(input_trigger(n)) >> CORE_MASK_SHIFT;
-        (0..OUTPUTS).filter(|out| mask & (1 << out) != 0).collect()
+    /// The outputs in a core mask.
+    fn outputs(mask: u64) -> impl Iterator<Item = u64> {
+        (0..OUTPUTS).filter(move |out| mask & (1 << out) != 0)
     }
 
     fn flag(&mut self, offset: u64, bits: u64) {
@@ -173,15 +175,19 @@ impl Resizer {
             if running {
                 return;
             }
+            // The mask can change while the job runs; the job keeps the
+            // outputs it started with.
+            let feeds = (value >> CORE_MASK_SHIFT) & ((1 << OUTPUTS) - 1);
+            self.feeds[n as usize] = feeds;
             self.done_at[n as usize] = Some(self.now + self.job_cycles);
             self.flag(INPUT + CHANNEL * n + FLAGS, IN_STARTED);
-            for out in self.outputs_of(n) {
+            for out in Self::outputs(feeds) {
                 self.set_status(output_trigger(out), START);
                 self.flag(OUTPUT + CHANNEL * out + FLAGS, OUT_STARTED);
             }
-        } else {
+        } else if running {
             self.done_at[n as usize] = None;
-            for out in self.outputs_of(n) {
+            for out in Self::outputs(std::mem::take(&mut self.feeds[n as usize])) {
                 self.set_status(output_trigger(out), STOPPED);
             }
         }
@@ -191,7 +197,7 @@ impl Resizer {
         self.done_at[n as usize] = None;
         self.set_status(input_trigger(n), STOPPED);
         self.flag(INPUT + CHANNEL * n + FLAGS, IN_FINISHED);
-        for out in self.outputs_of(n) {
+        for out in Self::outputs(std::mem::take(&mut self.feeds[n as usize])) {
             self.set_status(output_trigger(out), STOPPED);
             self.flag(OUTPUT + CHANNEL * out + FLAGS, OUT_FINISHED);
         }
@@ -204,13 +210,14 @@ impl Device for Resizer {
             novem_core::state::Blob(self.regs.save_state()?),
             self.now,
             self.done_at,
+            self.feeds,
             self.level,
         ))
     }
 
     fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
         let regs: novem_core::state::Blob;
-        (regs, self.now, self.done_at, self.level) = novem_core::state::decode(state)?;
+        (regs, self.now, self.done_at, self.feeds, self.level) = novem_core::state::decode(state)?;
         self.regs.load_state(&regs.0)
     }
 
@@ -258,6 +265,7 @@ impl Device for Resizer {
     fn reset(&mut self) {
         self.regs.reset();
         self.done_at = [None; INPUTS as usize];
+        self.feeds = [0; INPUTS as usize];
         self.level = false;
         self.lines.set(self.irq, false);
     }
@@ -336,6 +344,15 @@ mod tests {
     #[test]
     fn stopping_an_input_stops_it_at_once_without_flags() {
         let (mut r, _) = rsz();
+        r.write(input_trigger(0), AccessSize::Word, 0x101);
+        r.write(INPUT + FLAGS, AccessSize::Word, IN_STARTED);
+        // The stop clears the core mask too; the output still stops.
+        r.write(input_trigger(0), AccessSize::Word, 0);
+        assert_eq!(r.read(input_trigger(0), AccessSize::Word), 2);
+        assert_eq!(
+            r.read(output_trigger(0), AccessSize::Word) & STATUS,
+            STOPPED
+        );
         r.write(input_trigger(0), AccessSize::Word, 0x101);
         r.write(INPUT + FLAGS, AccessSize::Word, IN_STARTED);
         r.write(input_trigger(0), AccessSize::Word, 0x100);

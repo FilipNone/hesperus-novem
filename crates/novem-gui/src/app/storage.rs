@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use eframe::egui::{
     Color32, CornerRadius, FontId, Id, LayerId, Order, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2,
@@ -19,7 +19,7 @@ use novem_s9::install::{self, Installed};
 use novem_s9::private::CameraFiles;
 use novem_s9::{InputEvent, Machine};
 
-use super::{CardJob, Core, NovemApp};
+use super::{CardJob, Core, HomeCard, NovemApp};
 use crate::files::{self, Picker, Want};
 use crate::firmware::Request;
 use crate::panel::{Ask, CardView, Slot};
@@ -101,12 +101,12 @@ impl Storage {
     }
 
     /// The card to have in the slot at power-on, built from its folder.
-    pub fn card_for_boot(&mut self) -> Option<(SdCard, PathBuf)> {
+    pub(super) fn card_for_boot(&mut self) -> Option<HomeCard> {
         let card = self.card.as_ref()?;
         self.seated = Some(card.entries().unwrap_or_default());
         match build_card(card) {
-            Ok(built) => {
-                self.slot_error = None;
+            Ok((built, note)) => {
+                self.slot_error = note;
                 Some(built)
             }
             Err(error) => {
@@ -233,7 +233,7 @@ impl NovemApp {
         };
         self.storage.swap = None;
         match result {
-            Ok(()) => self.storage.slot_error = None,
+            Ok(note) => self.storage.slot_error = note,
             Err(reason) => {
                 self.storage.say(reason.clone(), BAD, now);
                 self.storage.slot_error = Some(reason);
@@ -398,12 +398,23 @@ impl NovemApp {
         if self.input.power {
             self.send(InputEvent::Power(false), now);
         }
+        // A swap under way finishes while the emulator can still answer it.
+        if let Some(swap) = self.storage.swap.take()
+            && let Some(Err(reason)) = swap.wait()
+        {
+            self.storage.say(reason, BAD, now);
+        }
         let mut machine = Machine::default();
         machine.send(InputEvent::ModeDial(self.input.mode_dial));
         machine.send(InputEvent::Monitor(self.input.monitor));
         self.input = machine.input().clone();
-        // Dropping the emulator puts the card's files back in its folder.
-        self.core = Core::Idle(Box::new(machine));
+        let old = std::mem::replace(&mut self.core, Core::Idle(Box::new(machine)));
+        if let Core::Running(emulation) = old
+            && let Some(mut card) = emulation.finish()
+            && let Err(reason) = card.sync()
+        {
+            self.storage.say(reason, BAD, now);
+        }
         self.storage.seated = None;
         self.firmware = None;
         self.firmware_error = None;
@@ -434,53 +445,106 @@ impl NovemApp {
     }
 }
 
-fn build_card(card: &Card) -> Result<(SdCard, PathBuf), String> {
-    let root = card.root().to_owned();
-    card_image::build(&root)
-        .map(|store| (SdCard::new(Box::new(store)), root))
-        .map_err(|error| format!("The SD card can't go in: {error}"))
+/// A card built from `card`'s folder, and a note on what didn't fit.
+fn build_card(card: &Card) -> Result<(HomeCard, Option<String>), String> {
+    let folder = card.root().to_owned();
+    let built =
+        card_image::build(&folder).map_err(|error| format!("The SD card can't go in: {error}"))?;
+    let note = built
+        .skipped
+        .split_first()
+        .map(|(first, rest)| match rest.len() {
+            0 => format!("Left off the card: {first}"),
+            more => format!("Left off the card: {first}, and {more} more"),
+        });
+    let home = HomeCard {
+        card: SdCard::new(Box::new(built.store)),
+        folder,
+        baseline: built.baseline,
+    };
+    Ok((home, note))
 }
+
+type SwapResult = Result<Option<String>, String>;
 
 /// Takes the card out of the camera, copies what the camera wrote back to
 /// its folder, and puts in a card built from the folder, off the UI thread.
 #[derive(Debug)]
 pub(super) struct CardSwap {
-    answer: Receiver<Result<(), String>>,
+    answer: Receiver<SwapResult>,
+    handle: Option<JoinHandle<()>>,
 }
 
 impl CardSwap {
     fn start(jobs: Sender<CardJob>, card: Card) -> Self {
         let (tx, rx) = channel();
-        thread::Builder::new()
+        let handle = thread::Builder::new()
             .name("novem-card-swap".to_owned())
             .spawn(move || {
                 let _ = tx.send(swap(&jobs, &card));
             })
             .expect("card swap thread");
-        Self { answer: rx }
+        Self {
+            answer: rx,
+            handle: Some(handle),
+        }
     }
 
-    fn poll(&self) -> Option<Result<(), String>> {
+    fn poll(&self) -> Option<SwapResult> {
         match self.answer.try_recv() {
             Ok(answer) => Some(answer),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err("the card swap stopped".to_owned())),
         }
     }
+
+    /// Waits for the swap to end.
+    fn wait(mut self) -> Option<SwapResult> {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        self.poll()
+    }
 }
 
-fn swap(jobs: &Sender<CardJob>, card: &Card) -> Result<(), String> {
+impl Drop for CardSwap {
+    /// The folder is never left half written.
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn swap(jobs: &Sender<CardJob>, card: &Card) -> SwapResult {
     let (tx, rx) = channel();
     if jobs.send(CardJob::Eject(tx)).is_err() {
-        return Ok(());
+        return Ok(None);
     }
-    if let Ok(Some((mut old, folder))) = rx.recv() {
-        card_image::sync_to_folder(old.store_mut(), &folder)
-            .map_err(|error| format!("The camera's files can't be copied off the card: {error}"))?;
+    // No answer means the emulator stopped and took its card home itself.
+    let Ok(old) = rx.recv() else {
+        return Ok(None);
+    };
+    if let Some(mut old) = old {
+        if let Err(reason) = old.sync() {
+            // The camera keeps its card, so nothing it wrote is lost.
+            let _ = jobs.send(CardJob::Insert(old));
+            return Err(reason);
+        }
+        return match build_card(card) {
+            Ok((new, note)) => {
+                let _ = jobs.send(CardJob::Insert(new));
+                Ok(note)
+            }
+            Err(reason) => {
+                let _ = jobs.send(CardJob::Insert(old));
+                Err(reason)
+            }
+        };
     }
-    let (new, root) = build_card(card)?;
-    let _ = jobs.send(CardJob::Insert(new, root));
-    Ok(())
+    let (new, note) = build_card(card)?;
+    let _ = jobs.send(CardJob::Insert(new));
+    Ok(note)
 }
 
 /// What a drop does once firmware is in.

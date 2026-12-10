@@ -336,7 +336,8 @@ impl SdCard {
             }
             (19, Transfer) => self.start(Phase::ReadBytes(TUNING_BLOCK.to_vec())),
             (23, Transfer) => {
-                self.preset_count = Some(arg);
+                // A count of 0 sets no count: the transfer runs to CMD12.
+                self.preset_count = (arg != 0).then_some(arg);
                 self.r1()
             }
             (24 | 25, Transfer) => {
@@ -457,7 +458,7 @@ impl SdCard {
                 let lba = *next;
                 *next += 1;
                 if let Some(left) = left {
-                    *left -= 1;
+                    *left = left.saturating_sub(1);
                     if *left == 0 {
                         self.transfer = Phase::None;
                         self.state = CardState::Transfer;
@@ -487,7 +488,7 @@ impl SdCard {
                 *next += 1;
                 let done = match left {
                     Some(left) => {
-                        *left -= 1;
+                        *left = left.saturating_sub(1);
                         *left == 0
                     }
                     None => false,
@@ -781,6 +782,13 @@ mod tests {
         card.command(18, 101);
         assert!(card.read_data().is_some());
         assert_eq!(card.read_data(), None, "CMD23 counted one block");
+        card.command(23, 0);
+        card.command(18, 101);
+        for _ in 0..3 {
+            assert!(card.read_data().is_some(), "a count of 0 runs to CMD12");
+        }
+        card.command(12, 0);
+        assert_eq!(card.read_data(), None);
     }
 
     #[test]

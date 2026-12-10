@@ -116,6 +116,12 @@ impl Aarch64 {
                 saved.affinity, self.config.affinity
             )));
         }
+        if saved.el > 3 {
+            return Err(state::StateError::Format(format!(
+                "exception level {}",
+                saved.el
+            )));
+        }
         self.restore_saved(saved);
         self.tlb.invalidate_all();
         self.fast = super::fast::FastMap::new();
@@ -152,5 +158,8 @@ mod tests {
             elsewhere.load_state(&bytes).is_err(),
             "another core's state"
         );
+        cpu.el = 4;
+        let bytes = cpu.save_state().unwrap();
+        assert!(other.load_state(&bytes).is_err(), "no EL4");
     }
 }

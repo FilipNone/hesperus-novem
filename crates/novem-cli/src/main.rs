@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use novem_firmware::{Format, entropy, isa, plf, upd, update};
+use novem_s9::card_image::Baseline;
 use novem_s9::install::FLASH_LEN as NEW_FLASH_LEN;
 use novem_s9::spec::{self, Confidence};
 use novem_s9::{BootOptions, ClockTime, InputEvent, Machine, RunState, private};
@@ -284,16 +285,32 @@ enum Action {
 /// Instructions between the press and release of a `tap`.
 const TAP_INSTRUCTIONS: u64 = 400_000_000;
 
-fn build_card(folder: &Path) -> Result<novem_core::sd::SdCard> {
-    let store = novem_s9::card_image::build(folder)
+/// A card built from `folder`, and what was on it, for [`sync_card`].
+fn build_card(folder: &Path) -> Result<(novem_core::sd::SdCard, Baseline)> {
+    let built = novem_s9::card_image::build(folder)
         .with_context(|| format!("building a card from {}", folder.display()))?;
-    Ok(novem_core::sd::SdCard::new(Box::new(store)))
+    for item in &built.skipped {
+        println!("Card skipped  {item}");
+    }
+    Ok((
+        novem_core::sd::SdCard::new(Box::new(built.store)),
+        built.baseline,
+    ))
 }
 
 /// Copies what the camera wrote back to the card's folder.
-fn sync_card(card: &mut novem_core::sd::SdCard, folder: &Path) {
-    match novem_s9::card_image::sync_to_folder(card.store_mut(), folder) {
-        Ok(written) => println!("Card synced   {written} file(s) to {}", folder.display()),
+fn sync_card(card: &mut novem_core::sd::SdCard, folder: &Path, baseline: Option<&Baseline>) {
+    match novem_s9::card_image::sync_to_folder(card.store_mut(), folder, baseline) {
+        Ok(synced) => {
+            println!(
+                "Card synced   {} file(s) to {}",
+                synced.written,
+                folder.display()
+            );
+            for item in synced.failed {
+                println!("Card failed   {item}");
+            }
+        }
         Err(error) => println!("Card synced   failed, the card's files can't be read: {error}"),
     }
 }
@@ -1061,8 +1078,12 @@ fn run(
     if let Some(clock) = clock {
         machine.set_clock(parse_clock(clock)?);
     }
+    // What was on the card in the slot when it was built from the folder.
+    let mut baseline = None;
     if let Some(folder) = card {
-        machine.insert_card(build_card(folder)?);
+        let (built, base) = build_card(folder)?;
+        machine.insert_card(built);
+        baseline = Some(base);
         println!("Card          {}", folder.display());
     }
 
@@ -1095,11 +1116,15 @@ fn run(
             machine.instructions(),
             started.elapsed().as_secs_f64()
         );
-        // A state saved with an empty slot gets the --card card now.
+        // A state saved with an empty slot gets the --card card now. One
+        // saved with a card keeps it, and nothing says what it started as.
+        baseline = None;
         if let Some(folder) = card
             && !machine.status().card
         {
-            machine.insert_card(build_card(folder)?);
+            let (built, base) = build_card(folder)?;
+            machine.insert_card(built);
+            baseline = Some(base);
             println!("Card in       {}", folder.display());
         }
     }
@@ -1117,87 +1142,99 @@ fn run(
     };
 
     let mut fault = None;
-    match instructions {
-        Some(limit) => {
-            // Times count every instruction the machine ran, so they carry
-            // on from a loaded state.
-            for (at, action) in parse_inputs(input.unwrap_or(""))? {
+    let outcome = (|| -> Result<()> {
+        match instructions {
+            Some(limit) => {
+                // Times count every instruction the machine ran, so they carry
+                // on from a loaded state.
+                for (at, action) in parse_inputs(input.unwrap_or(""))? {
+                    let done = machine.instructions();
+                    if at > done
+                        && let Err(error) =
+                            machine.run_instructions(at.min(limit).saturating_sub(done))
+                    {
+                        fault = Some(error);
+                        break;
+                    }
+                    let done = machine.instructions();
+                    if done >= limit || at > limit {
+                        break;
+                    }
+                    match action {
+                        Action::Send(event) => {
+                            println!("Input         {done} {event:?}");
+                            machine.send(event);
+                        }
+                        Action::SaveLcd => {
+                            let path = lcd
+                                .context("an lcd input item needs --lcd")?
+                                .with_extension(format!("{at}.png"));
+                            save_lcd(&mut machine, &path)?;
+                            println!("LCD           {done} {}", path.display());
+                        }
+                        Action::SaveState => {
+                            let path = states
+                                .save
+                                .context("a save input item needs --save-state")?
+                                .with_extension(format!("{at}.novem-state"));
+                            save_state(&machine, &path)?;
+                        }
+                        Action::Eject => {
+                            let folder = card.context("an eject input item needs --card")?;
+                            if let Some(mut out) = machine.eject_card() {
+                                sync_card(&mut out, folder, baseline.take().as_ref());
+                            }
+                            println!("Card out      {done}");
+                        }
+                        Action::Insert => {
+                            let folder = card.context("an insert input item needs --card")?;
+                            // A card already in comes out first, with its files.
+                            if let Some(mut out) = machine.eject_card() {
+                                sync_card(&mut out, folder, baseline.take().as_ref());
+                            }
+                            let (built, base) = build_card(folder)?;
+                            machine.insert_card(built);
+                            baseline = Some(base);
+                            println!("Card in       {done}");
+                        }
+                    }
+                }
                 let done = machine.instructions();
-                if at > done
-                    && let Err(error) = machine.run_instructions(at.min(limit).saturating_sub(done))
+                if fault.is_none()
+                    && done < limit
+                    && let Err(error) = machine.run_instructions(limit - done)
                 {
                     fault = Some(error);
-                    break;
-                }
-                let done = machine.instructions();
-                if done >= limit || at > limit {
-                    break;
-                }
-                match action {
-                    Action::Send(event) => {
-                        println!("Input         {done} {event:?}");
-                        machine.send(event);
-                    }
-                    Action::SaveLcd => {
-                        let path = lcd
-                            .context("an lcd input item needs --lcd")?
-                            .with_extension(format!("{at}.png"));
-                        save_lcd(&mut machine, &path)?;
-                        println!("LCD           {done} {}", path.display());
-                    }
-                    Action::SaveState => {
-                        let path = states
-                            .save
-                            .context("a save input item needs --save-state")?
-                            .with_extension(format!("{at}.novem-state"));
-                        save_state(&machine, &path)?;
-                    }
-                    Action::Eject => {
-                        let folder = card.context("an eject input item needs --card")?;
-                        if let Some(mut out) = machine.eject_card() {
-                            sync_card(&mut out, folder);
-                        }
-                        println!("Card out      {done}");
-                    }
-                    Action::Insert => {
-                        let folder = card.context("an insert input item needs --card")?;
-                        machine.insert_card(build_card(folder)?);
-                        println!("Card in       {done}");
-                    }
                 }
             }
-            let done = machine.instructions();
-            if fault.is_none()
-                && done < limit
-                && let Err(error) = machine.run_instructions(limit - done)
-            {
-                fault = Some(error);
-            }
-        }
-        None => {
-            for _ in 0..frames {
-                if let Err(error) = machine.run_frame() {
-                    fault = Some(error);
-                    break;
-                }
-                if matches!(machine.run_state(), RunState::Halted(_)) {
-                    break;
+            None => {
+                for _ in 0..frames {
+                    if let Err(error) = machine.run_frame() {
+                        fault = Some(error);
+                        break;
+                    }
+                    if matches!(machine.run_state(), RunState::Halted(_)) {
+                        break;
+                    }
                 }
             }
         }
-    }
 
-    if let Some(path) = lcd {
-        save_lcd(&mut machine, path)?;
-    }
-    if let Some(path) = states.save {
-        save_state(&machine, path)?;
-    }
+        if let Some(path) = lcd {
+            save_lcd(&mut machine, path)?;
+        }
+        if let Some(path) = states.save {
+            save_state(&machine, path)?;
+        }
+        Ok(())
+    })();
+    // The camera's files go back to the folder however the run ended.
     if let Some(folder) = card
         && let Some(mut out) = machine.eject_card()
     {
-        sync_card(&mut out, folder);
+        sync_card(&mut out, folder, baseline.as_ref());
     }
+    outcome?;
 
     let status = machine.status();
     println!("State         {:?}", status.run_state);

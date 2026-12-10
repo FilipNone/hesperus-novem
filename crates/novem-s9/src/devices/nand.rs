@@ -157,7 +157,9 @@ impl NandController {
 
     fn dma_address(&self, bus: u64) -> u64 {
         if bus & DMA_DRAM_FLAG != 0 {
-            DMA_DRAM_BASE + self.window.load(Ordering::Relaxed) + (bus & (DMA_DRAM_FLAG - 1))
+            DMA_DRAM_BASE
+                .wrapping_add(self.window.load(Ordering::Relaxed))
+                .wrapping_add(bus & (DMA_DRAM_FLAG - 1))
         } else {
             bus
         }
@@ -319,7 +321,9 @@ pub struct WindowMap(pub DmaWindow);
 impl novem_core::sdhci::DmaMap for WindowMap {
     fn bus_address(&self, dma: u64) -> u64 {
         if dma & DMA_DRAM_FLAG != 0 {
-            DMA_DRAM_BASE + self.0.load(Ordering::Relaxed) + (dma & (DMA_DRAM_FLAG - 1))
+            DMA_DRAM_BASE
+                .wrapping_add(self.0.load(Ordering::Relaxed))
+                .wrapping_add(dma & (DMA_DRAM_FLAG - 1))
         } else {
             dma
         }

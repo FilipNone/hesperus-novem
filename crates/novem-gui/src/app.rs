@@ -18,7 +18,7 @@ use eframe::egui::{
 };
 use novem_core::Framebuffer;
 use novem_core::sd::SdCard;
-use novem_s9::card_image;
+use novem_s9::card_image::{self, Baseline};
 use novem_s9::{
     Button, ClockTime, InputEvent, InputState, Machine, Monitor, RunState, ShutterStage, Status,
     private,
@@ -74,24 +74,53 @@ struct Emulation {
     cards: Sender<CardJob>,
     published: Arc<Mutex<Published>>,
     stop: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
+    /// Hands back the card in the slot when the thread stops.
+    handle: Option<JoinHandle<Option<HomeCard>>>,
+}
+
+/// A card in the camera and the folder it was built from.
+#[derive(Debug)]
+pub(crate) struct HomeCard {
+    card: SdCard,
+    folder: PathBuf,
+    baseline: Baseline,
+}
+
+impl HomeCard {
+    /// Copies what the camera wrote back to the folder. Returns why some
+    /// of it couldn't be, if it couldn't.
+    fn sync(&mut self) -> Result<(), String> {
+        let synced = card_image::sync_to_folder(
+            self.card.store_mut(),
+            &self.folder,
+            Some(&self.baseline),
+        )
+        .map_err(|error| format!("The camera's files can't be read off the card: {error}"))?;
+        match synced.failed.as_slice() {
+            [] => Ok(()),
+            [first, rest @ ..] => Err(format!(
+                "{} of the camera's files couldn't be copied to the card folder: {first}",
+                rest.len() + 1
+            )),
+        }
+    }
 }
 
 /// Card work for the emulation thread, which owns the slot.
 #[derive(Debug)]
-enum CardJob {
+pub(crate) enum CardJob {
     /// Put this card in. Its files go back to the folder when it comes out.
-    Insert(SdCard, PathBuf),
-    /// Take the card out and hand it back with its folder.
-    Eject(Sender<Option<(SdCard, PathBuf)>>),
+    Insert(HomeCard),
+    /// Take the card out and hand it back.
+    Eject(Sender<Option<HomeCard>>),
 }
 
 impl Emulation {
     /// Starts the emulator on `machine`, with `card` already in the slot.
-    fn spawn(mut machine: Machine, card: Option<(SdCard, PathBuf)>) -> Self {
+    fn spawn(mut machine: Machine, card: Option<HomeCard>) -> Self {
         let (cards, jobs) = channel();
         if let Some(card) = card {
-            let _ = cards.send(CardJob::Insert(card.0, card.1));
+            let _ = cards.send(CardJob::Insert(card));
         }
         let (events, inbox) = channel();
         let published = Arc::new(Mutex::new(Published {
@@ -117,13 +146,22 @@ impl Emulation {
             handle: Some(handle),
         }
     }
+
+    /// Stops the emulator and takes the card out.
+    fn finish(mut self) -> Option<HomeCard> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.handle.take()?.join().ok().flatten()
+    }
 }
 
 impl Drop for Emulation {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        // Closing the window still gets the camera's files home.
+        if let Some(handle) = self.handle.take()
+            && let Ok(Some(mut card)) = handle.join()
+        {
+            let _ = card.sync();
         }
     }
 }
@@ -134,7 +172,7 @@ fn emulate(
     jobs: &Receiver<CardJob>,
     published: &Arc<Mutex<Published>>,
     stop: &AtomicBool,
-) {
+) -> Option<HomeCard> {
     let mut refreshed = Instant::now();
     let mut home = None;
     while !stop.load(Ordering::Relaxed) {
@@ -158,21 +196,37 @@ fn emulate(
             refreshed = Instant::now();
         }
     }
-    // What the camera wrote goes back to the card's folder.
-    if let (Some(mut card), Some(folder)) = (machine.eject_card(), home) {
-        let _ = card_image::sync_to_folder(card.store_mut(), &folder);
-    }
+    take_card(machine, &mut home)
 }
 
-fn take_card_jobs(machine: &mut Machine, jobs: &Receiver<CardJob>, home: &mut Option<PathBuf>) {
+/// Takes the card out of the slot, with where it came from.
+fn take_card(machine: &mut Machine, home: &mut Option<(PathBuf, Baseline)>) -> Option<HomeCard> {
+    let card = machine.eject_card()?;
+    let (folder, baseline) = home.take()?;
+    Some(HomeCard {
+        card,
+        folder,
+        baseline,
+    })
+}
+
+fn take_card_jobs(
+    machine: &mut Machine,
+    jobs: &Receiver<CardJob>,
+    home: &mut Option<(PathBuf, Baseline)>,
+) {
     for job in jobs.try_iter() {
         match job {
-            CardJob::Insert(card, folder) => {
-                machine.insert_card(card);
-                *home = Some(folder);
+            CardJob::Insert(new) => {
+                // Only one card fits, so one still in goes home first.
+                if let Some(mut old) = take_card(machine, home) {
+                    let _ = old.sync();
+                }
+                machine.insert_card(new.card);
+                *home = Some((new.folder, new.baseline));
             }
             CardJob::Eject(reply) => {
-                let _ = reply.send(machine.eject_card().zip(home.take()));
+                let _ = reply.send(take_card(machine, home));
             }
         }
     }
@@ -1312,14 +1366,27 @@ mod tests {
             {
                 let mut slot = slot.lock().unwrap();
                 let card = slot.as_mut().expect("a card in the slot");
-                card_image::sync_to_folder(card.store_mut(), seen.path()).unwrap();
+                card_image::sync_to_folder(card.store_mut(), seen.path(), None).unwrap();
             }
             assert!(seen.path().join("NEW.TXT").is_file(), "the camera sees it");
+
+            // Removed from the folder, it stays removed.
+            std::fs::remove_file(folder.join("NEW.TXT")).unwrap();
+            rig.until("the card is in without it", |app| {
+                app.storage.swap.is_none()
+                    && app.status().card
+                    && app
+                        .storage
+                        .seated
+                        .as_ref()
+                        .is_some_and(|seated| seated.iter().all(|e| e.name != "NEW.TXT"))
+            });
+            assert!(!folder.join("NEW.TXT").exists());
 
             // A file the camera wrote goes to the folder when it stops.
             let written = tempfile::tempdir().unwrap();
             std::fs::write(written.path().join("P1000001.JPG"), b"photo").unwrap();
-            let store = card_image::build(written.path()).unwrap();
+            let store = card_image::build(written.path()).unwrap().store;
             slot.lock().unwrap().replace(SdCard::new(Box::new(store)));
             rig.app.shut_down(0.0);
             assert!(folder.join("P1000001.JPG").is_file());
