@@ -80,7 +80,7 @@ On a Ryzen 9 5900X the time zone prompt appears about 10 seconds after power-on,
 
 ### Saved states
 
-`Machine::save_state` writes the whole machine to bytes: every core's registers, the RAM pages that aren't zero, each device's registers, the NAND pages written since power-on, the pins, the input state and the SD card in the slot, blocks included. `Machine::load_state` reads them back into a machine booted from the same image. Translated code and the TLBs aren't saved; they fill again. A state at live view is about 140 MB and loads in a tenth of a second, and a run continued from it ends in the same registers and LCD as one that never stopped.
+`Machine::save_state` writes the whole machine to bytes: every core's registers, the RAM pages that aren't zero, each device's registers, the NAND pages written since power-on, the pins, the input state and the SD card in the slot, blocks included. `Machine::load_state` reads them back into a machine booted from the same image. Translated code and the TLBs aren't saved; they fill again. A state at live view is about 220 MB, most of it Linux's memory, and loads in a fifth of a second, and a run continued from it ends in the same registers and LCD as one that never stopped.
 
 The CLI saves with `--save-state FILE` at the end of a run, or at `N:save` items in `--input`, and carries on with `--load-state FILE`. `--card DIR` puts in a card built from a folder; `N:eject` and `N:insert` take it out and put it back, and the camera's files go back to the folder when the card comes out or the run ends. Instruction counts in `--instructions` and `--input` count from power-on, so a script can start from a state partway through it. States hold firmware memory, so keep them under `private/`.
 

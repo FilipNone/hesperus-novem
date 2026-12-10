@@ -30,14 +30,18 @@ These images use the plain drawing of the body. If Panasonic's product photos ar
 
 ## Features
 
-Hesperus Novem runs the first part of the S9's own firmware. You bring the firmware and its decryption key from your own camera; the project ships neither. This is what works today:
+Hesperus Novem runs the S9's own firmware as far as live view and the menus. You bring the firmware and its decryption key from your own camera; the project ships neither. This is what works today:
 
-- An ARMv8-A (AArch64) CPU interpreter written from scratch, with the MMU, exceptions, the generic timer and a GICv3 interrupt controller. It boots the S9's U-Boot and Linux 4.19 kernel as far as mounting the root filesystem and starting `/sbin/init`, from the command line and from the desktop window. The display, storage and most other peripherals are still stubs, so nothing reaches the camera screen yet; the window shows the firmware's serial console instead.
+- An ARMv8-A (AArch64) CPU written from scratch, with an interpreter, a translator to host code, the MMU, exceptions, the generic timer and a GICv3 interrupt controller. It runs the camera's RTOS on three cores and U-Boot and Linux 4.19 on the fourth.
+- The camera's screens on the emulated monitor: the first-start prompts, live view's information screen (with no picture yet), the control panel, the quick menu and the full menu. The buttons, dials, touch screen and shutter button reach the firmware the way they do on the camera, and settings you change stick.
+- The camera's clock, battery gauge and power ICs. The clock runs with emulated time, and a slider sets the battery's charge.
+- An SD card, filled from a folder on your computer. The camera mounts it, counts the pictures left and writes its folders on it, and Firmware Update in the Setup menu finds an update you put there.
+- Saved machine states, so `novem run` can carry on from live view instead of booting each time.
 - The camera's firmware update path, in the camera's order: CRC, P-256 signature, AES decryption and a SHA-256 check of every partition, then a write into a virtual flash image. Nothing is written if a check fails.
 - Firmware install in the window: drop Panasonic's ZIP on the camera, or choose it, and it unpacks, installs and boots. Later downloads go onto a virtual SD card, a folder you can pick.
 - A desktop window with the S9's rear and top views. Every button, both dials, the mode dial, the power lever, the two-stage shutter button and the touch screen work with the mouse. Most of them also have a keyboard key, which you can see by hovering over the control.
 - A free-angle monitor that swings out and turns on two hinges that block each other the way the real ones do. Press M to step through its positions.
-- A side panel with the machine state, the position of every control, a log of input events and, once firmware is running, its serial console.
+- A side panel with the machine state, the position of every control, the clock, the battery, a log of input events and, once firmware is running, its serial console.
 - Tools for Panasonic's UPD body firmware: header, partition table, integrity checks, extraction and decryption. Plaintext code gets an entropy map and a guess at its instruction set. PLF lens firmware is recognised but not parsed yet.
 - Help for bringing up an undocumented SoC: the bus logs every access to an unmapped address, and stub devices count register reads and writes.
 - `novem hw`, which lists the S9's hardware blocks and how much is known about each. Sources are in [docs/hardware.md](docs/hardware.md).
@@ -86,6 +90,16 @@ To boot the firmware, decrypt it with the key from your camera and run its `prog
 novem fw decrypt <file> --out <dir> --key-file private/keys/<key>
 novem run --program <dir>/05_program_*.bin --console
 ```
+
+With a whole flash image, `--camera` boots the camera itself. This run presses its way through the first-start prompts and saves the screen and the machine at live view, with a card made from the `card` folder:
+
+```sh
+novem run --flash <flash.bin> --camera --card card --instructions 5800000000 \
+  --input 1000000000:tap:menu,1700000000:tap:menu,2400000000:tap:menu,3100000000:tap:up,3800000000:tap:menu,4500000000:tap:menu,5200000000:tap:menu \
+  --lcd live-view.png --save-state live-view.novem-state
+```
+
+`--load-state live-view.novem-state` carries on from there; `novem run --help` lists the other input items.
 
 The window is simpler: start it with no firmware and drop [Panasonic's download](https://av.jpn.support.panasonic.com/support/global/cs/dsc/download/ff/dl/s9.html) on the camera, or click Choose file. The first time, it asks for the files that hold the keys: the decryption key is required, the signature key optional. On Wayland, use Choose file; dropping files needs X11, Windows or macOS for now.
 
