@@ -1353,9 +1353,11 @@ mod tests {
             rig.until("the card is in", |app| app.status().card);
 
             std::fs::write(folder.join("NEW.TXT"), b"from the host").unwrap();
+            // The slot itself, since the published status can lag a swap.
+            let seated =
+                |app: &NovemApp| app.storage.swap.is_none() && slot.lock().unwrap().is_some();
             rig.until("the card is back in", |app| {
-                app.storage.swap.is_none()
-                    && app.status().card
+                seated(app)
                     && app
                         .storage
                         .seated
@@ -1373,8 +1375,7 @@ mod tests {
             // Removed from the folder, it stays removed.
             std::fs::remove_file(folder.join("NEW.TXT")).unwrap();
             rig.until("the card is in without it", |app| {
-                app.storage.swap.is_none()
-                    && app.status().card
+                seated(app)
                     && app
                         .storage
                         .seated
