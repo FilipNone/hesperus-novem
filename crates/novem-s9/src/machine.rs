@@ -238,8 +238,8 @@ pub const COUNTER_BASE: u64 = 0x0d14_0000;
 pub const COUNTER_LEN: u64 = 0x1000;
 /// On-chip RAM the application keeps its NAND page buffers in: the
 /// controller DMAs a page to 0x1800_2200 and the CPU reads its spare bytes
-/// at 0x1800_2A00; the driver also uses 0x1800_6000 and 0x1800_7000. The
-/// real size is unknown.
+/// at 0x1800_2A00. Linux's `sdd.ko` keeps its ADMA2 descriptor tables at
+/// 0x1800_6000 (SD1) and 0x1800_7000 (SD2). The real size is unknown.
 pub const NF_SRAM_BASE: u64 = 0x1800_0000;
 pub const NF_SRAM_SIZE: u64 = 0x1_0000;
 /// The always-on ADC and its interrupt, entry 10 of the application's
