@@ -6,19 +6,23 @@
 //! how it's going.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::thread;
 
 use eframe::egui::{
     Color32, CornerRadius, FontId, Id, LayerId, Order, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2,
 };
+use novem_core::sd::SdCard;
 use novem_s9::card::{Card, Entry};
+use novem_s9::card_image;
 use novem_s9::install::{self, Installed};
 use novem_s9::private::CameraFiles;
 use novem_s9::{InputEvent, Machine};
 
-use super::{Core, NovemApp};
+use super::{CardJob, Core, NovemApp};
 use crate::files::{self, Picker, Want};
 use crate::firmware::Request;
-use crate::panel::{Ask, CardView};
+use crate::panel::{Ask, CardView, Slot};
 use crate::setup::{self, Action, CardCopy, Setup, Stage};
 
 /// Seconds between reads of the card's folder, so files added in a file
@@ -48,6 +52,12 @@ pub struct Storage {
     scanned: Option<f64>,
     fresh: Option<(String, f64)>,
     copy: Option<CardCopy>,
+    /// The folder's top level when the card in the camera was built from
+    /// it. A change means the card goes out and back in with the new files.
+    pub(super) seated: Option<Vec<Entry>>,
+    pub(super) swap: Option<CardSwap>,
+    /// Why the card couldn't go into the camera.
+    slot_error: Option<String>,
     /// The running firmware is the one an install wrote.
     pub installed: bool,
     pub confirm_remove: bool,
@@ -73,15 +83,37 @@ impl Storage {
         self.root.as_deref().map(CameraFiles::new)
     }
 
-    pub fn card_view(&self) -> Option<CardView<'_>> {
+    pub fn card_view(&self, in_camera: bool) -> Option<CardView<'_>> {
         let card = self.card.as_ref()?;
+        let slot = match in_camera {
+            _ if self.swap.is_some() => Slot::Swapping,
+            true => Slot::In,
+            false => Slot::Out,
+        };
         Some(CardView {
             root: card.root(),
             entries: &self.entries,
-            error: self.card_error.as_deref(),
+            error: self.card_error.as_deref().or(self.slot_error.as_deref()),
             fresh: self.fresh.as_ref().map(|(name, at)| (name.as_str(), *at)),
             copying: self.copy.is_some(),
+            slot,
         })
+    }
+
+    /// The card to have in the slot at power-on, built from its folder.
+    pub fn card_for_boot(&mut self) -> Option<(SdCard, PathBuf)> {
+        let card = self.card.as_ref()?;
+        self.seated = Some(card.entries().unwrap_or_default());
+        match build_card(card) {
+            Ok(built) => {
+                self.slot_error = None;
+                Some(built)
+            }
+            Err(error) => {
+                self.slot_error = Some(error);
+                None
+            }
+        }
     }
 
     fn say(&mut self, text: impl Into<String>, fill: Color32, now: f64) {
@@ -171,6 +203,46 @@ impl NovemApp {
         if self.storage.scanned.is_none_or(|at| now - at >= RESCAN) {
             self.storage.rescan(now);
         }
+        self.finish_swap(now);
+        self.reseat_card();
+    }
+
+    /// Files changed in the card's folder reach the camera the way they
+    /// would on a real one: the card comes out, and goes back in with them.
+    fn reseat_card(&mut self) {
+        let storage = &mut self.storage;
+        let Core::Running(emu) = &self.core else {
+            storage.seated = None;
+            return;
+        };
+        if storage.swap.is_some() || storage.copy.is_some() || storage.scanned.is_none() {
+            return;
+        }
+        let Some(card) = &storage.card else {
+            return;
+        };
+        if storage.seated.as_ref() != Some(&storage.entries) {
+            storage.seated = Some(storage.entries.clone());
+            storage.swap = Some(CardSwap::start(emu.cards.clone(), card.clone()));
+        }
+    }
+
+    fn finish_swap(&mut self, now: f64) {
+        let Some(result) = self.storage.swap.as_ref().and_then(CardSwap::poll) else {
+            return;
+        };
+        self.storage.swap = None;
+        match result {
+            Ok(()) => self.storage.slot_error = None,
+            Err(reason) => {
+                self.storage.say(reason.clone(), BAD, now);
+                self.storage.slot_error = Some(reason);
+            }
+        }
+        // Files the camera wrote are in the folder now; they don't count
+        // as a change.
+        self.storage.rescan(now);
+        self.storage.seated = Some(self.storage.entries.clone());
     }
 
     fn finish_copy(&mut self, now: f64) {
@@ -318,7 +390,7 @@ impl NovemApp {
 
     /// Stops the emulator and puts an empty machine in its place, with the
     /// dials and monitor where they were.
-    fn shut_down(&mut self, now: f64) {
+    pub(super) fn shut_down(&mut self, now: f64) {
         if self.input.power {
             self.send(InputEvent::Power(false), now);
         }
@@ -326,7 +398,9 @@ impl NovemApp {
         machine.send(InputEvent::ModeDial(self.input.mode_dial));
         machine.send(InputEvent::Monitor(self.input.monitor));
         self.input = machine.input().clone();
+        // Dropping the emulator puts the card's files back in its folder.
         self.core = Core::Idle(Box::new(machine));
+        self.storage.seated = None;
         self.firmware = None;
         self.firmware_error = None;
         self.storage.installed = false;
@@ -354,6 +428,55 @@ impl NovemApp {
             }
         }
     }
+}
+
+fn build_card(card: &Card) -> Result<(SdCard, PathBuf), String> {
+    let root = card.root().to_owned();
+    card_image::build(&root)
+        .map(|store| (SdCard::new(Box::new(store)), root))
+        .map_err(|error| format!("The SD card can't go in: {error}"))
+}
+
+/// Takes the card out of the camera, copies what the camera wrote back to
+/// its folder, and puts in a card built from the folder, off the UI thread.
+#[derive(Debug)]
+pub(super) struct CardSwap {
+    answer: Receiver<Result<(), String>>,
+}
+
+impl CardSwap {
+    fn start(jobs: Sender<CardJob>, card: Card) -> Self {
+        let (tx, rx) = channel();
+        thread::Builder::new()
+            .name("novem-card-swap".to_owned())
+            .spawn(move || {
+                let _ = tx.send(swap(&jobs, &card));
+            })
+            .expect("card swap thread");
+        Self { answer: rx }
+    }
+
+    fn poll(&self) -> Option<Result<(), String>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("the card swap stopped".to_owned())),
+        }
+    }
+}
+
+fn swap(jobs: &Sender<CardJob>, card: &Card) -> Result<(), String> {
+    let (tx, rx) = channel();
+    if jobs.send(CardJob::Eject(tx)).is_err() {
+        return Ok(());
+    }
+    if let Ok(Some((mut old, folder))) = rx.recv() {
+        card_image::sync_to_folder(old.store_mut(), &folder)
+            .map_err(|error| format!("The camera's files can't be copied off the card: {error}"))?;
+    }
+    let (new, root) = build_card(card)?;
+    let _ = jobs.send(CardJob::Insert(new, root));
+    Ok(())
 }
 
 /// What a drop does once firmware is in.

@@ -296,12 +296,33 @@ impl NandController {
 /// window. Only the two words at 0x140400B0 are modelled.
 #[derive(Debug)]
 pub struct NandDmaWindow {
+    name: &'static str,
     window: DmaWindow,
 }
 
 impl NandDmaWindow {
     pub fn new(window: DmaWindow) -> Self {
-        Self { window }
+        Self::named("nand-dma-window", window)
+    }
+
+    /// The same register for another DMA master.
+    pub fn named(name: &'static str, window: DmaWindow) -> Self {
+        Self { name, window }
+    }
+}
+
+/// Bus addresses through a DRAM window, for DMA masters on the same 32-bit
+/// port as the NAND controller.
+#[derive(Debug, Clone)]
+pub struct WindowMap(pub DmaWindow);
+
+impl novem_core::sdhci::DmaMap for WindowMap {
+    fn bus_address(&self, dma: u64) -> u64 {
+        if dma & DMA_DRAM_FLAG != 0 {
+            DMA_DRAM_BASE + self.0.load(Ordering::Relaxed) + (dma & (DMA_DRAM_FLAG - 1))
+        } else {
+            dma
+        }
     }
 }
 
@@ -317,7 +338,7 @@ impl Device for NandDmaWindow {
     }
 
     fn name(&self) -> &str {
-        "nand-dma-window"
+        self.name
     }
 
     fn read(&mut self, offset: u64, size: AccessSize) -> u64 {

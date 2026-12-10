@@ -89,7 +89,8 @@ enum Command {
         /// `rotate:DIAL:DETENTS`, `mode:POSITION` (iA, P, A, S, M, CV, S&Q,
         /// C1 to C3), `touch:X:Y` and `untouch` in LCD pixels,
         /// `battery:PERCENT`, `shutter:half|full|off`, `lcd`, which saves the
-        /// LCD next to --lcd, and `save`.
+        /// LCD next to --lcd, `save`, and `eject` and `insert` for the
+        /// --card card.
         /// Needs --instructions.
         #[arg(long)]
         input: Option<String>,
@@ -110,6 +111,11 @@ enum Command {
         /// a fixed time, so the default is 2026-01-01 12:00.
         #[arg(long)]
         clock: Option<String>,
+        /// Put in an SD card holding this folder's files. Files the camera
+        /// writes are copied back into it after the run. A loaded state
+        /// brings back the card it was saved with instead.
+        #[arg(long)]
+        card: Option<PathBuf>,
     },
 }
 
@@ -233,6 +239,7 @@ fn main() -> Result<()> {
             load_state,
             save_state,
             clock,
+            card,
         } => run(
             frames,
             flash.as_deref(),
@@ -251,6 +258,7 @@ fn main() -> Result<()> {
                 save: save_state.as_deref(),
             },
             clock.as_deref(),
+            card.as_deref(),
         ),
     }
 }
@@ -268,10 +276,26 @@ enum Action {
     Send(InputEvent),
     SaveLcd,
     SaveState,
+    Eject,
+    Insert,
 }
 
 /// Instructions between the press and release of a `tap`.
 const TAP_INSTRUCTIONS: u64 = 400_000_000;
+
+fn build_card(folder: &Path) -> Result<novem_core::sd::SdCard> {
+    let store = novem_s9::card_image::build(folder)
+        .with_context(|| format!("building a card from {}", folder.display()))?;
+    Ok(novem_core::sd::SdCard::new(Box::new(store)))
+}
+
+/// Copies what the camera wrote back to the card's folder.
+fn sync_card(card: &mut novem_core::sd::SdCard, folder: &Path) {
+    match novem_s9::card_image::sync_to_folder(card.store_mut(), folder) {
+        Ok(written) => println!("Card synced   {written} file(s) to {}", folder.display()),
+        Err(error) => println!("Card synced   failed, the card's files can't be read: {error}"),
+    }
+}
 
 /// Parses `--clock`: a civil date and time, or `now` for the host's.
 fn parse_clock(spec: &str) -> Result<ClockTime> {
@@ -329,6 +353,8 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
                 events.push((at, Action::Send(InputEvent::Shutter(stage))));
             }
             ["save"] => events.push((at, Action::SaveState)),
+            ["eject"] => events.push((at, Action::Eject)),
+            ["insert"] => events.push((at, Action::Insert)),
             ["press", name] => events.push((at, Action::Send(InputEvent::Press(button(name)?)))),
             ["release", name] => {
                 events.push((at, Action::Send(InputEvent::Release(button(name)?))));
@@ -1024,6 +1050,7 @@ fn run(
     lcd: Option<&Path>,
     states: States<'_>,
     clock: Option<&str>,
+    card: Option<&Path>,
 ) -> Result<()> {
     let mut machine = Machine::default();
     if console {
@@ -1032,6 +1059,10 @@ fn run(
     machine.send(InputEvent::Power(true));
     if let Some(clock) = clock {
         machine.set_clock(parse_clock(clock)?);
+    }
+    if let Some(folder) = card {
+        machine.insert_card(build_card(folder)?);
+        println!("Card          {}", folder.display());
     }
 
     let options = BootOptions {
@@ -1113,6 +1144,18 @@ fn run(
                             .with_extension(format!("{at}.novem-state"));
                         save_state(&machine, &path)?;
                     }
+                    Action::Eject => {
+                        let folder = card.context("an eject input item needs --card")?;
+                        if let Some(mut out) = machine.eject_card() {
+                            sync_card(&mut out, folder);
+                        }
+                        println!("Card out      {done}");
+                    }
+                    Action::Insert => {
+                        let folder = card.context("an insert input item needs --card")?;
+                        machine.insert_card(build_card(folder)?);
+                        println!("Card in       {done}");
+                    }
                 }
             }
             let done = machine.instructions();
@@ -1141,6 +1184,11 @@ fn run(
     }
     if let Some(path) = states.save {
         save_state(&machine, path)?;
+    }
+    if let Some(folder) = card
+        && let Some(mut out) = machine.eject_card()
+    {
+        sync_card(&mut out, folder);
     }
 
     let status = machine.status();

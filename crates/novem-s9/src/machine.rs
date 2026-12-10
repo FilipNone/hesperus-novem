@@ -4,6 +4,8 @@
 use std::sync::{Arc, Mutex};
 
 use novem_core::irq::{IrqLines, SharedIrqLines};
+use novem_core::sd::SdCard;
+use novem_core::sdhci::{Sdhci, SdhciConfig, SharedSlot};
 use novem_core::state::Blob;
 use novem_core::{
     Aarch64, Aarch64Config, Bus, BusState, Cpu, CpuFault, Cycles, Framebuffer, Memory, RegionInfo,
@@ -88,6 +90,25 @@ pub const PMC_PINCTRL_LEN: u64 = 0x1000;
 pub const PMC_EXIU_BASE: u64 = 0x0dff_3000;
 pub const PMC_EXIU_LEN: u64 = 0x1000;
 pub const PMC_EXIU_IRQ: u32 = 32 + 364;
+/// The card slot's host, channel 1 of `sdd.ko`: its UHS-I registers at
+/// 0x19820000, with Linux's interrupt 221 (`sd1_uhs1`).
+pub const SD1_BASE: u64 = 0x1982_0000;
+pub const SD1_LEN: u64 = 0x1000;
+pub const SD1_IRQ: u32 = 221;
+/// SD1's DRAM window, set for Linux by loader1 through SiP call
+/// 0x8200C001 (`sdd.ko`'s `Sys_Addr_Get_Hw_Addr`).
+pub const SD1_DMA_WINDOW: u64 = 0x140f_c0d0;
+/// What `sdd.ko` checks before it uses ADMA2 (`MD_SD1_Set_DMA_Mode`):
+/// capability bit 19 and a non-zero vendor version. The real vendor
+/// version hasn't been read.
+const SD1_CONFIG: SdhciConfig = SdhciConfig {
+    capabilities: (1 << 28) | (1 << 24) | (1 << 22) | (1 << 21) | (1 << 19) | (50 << 8) | 1,
+    max_current: 0x40,
+    version: 0x1002,
+};
+/// The card detect switch, low while a card is in. The application's key
+/// scan reads it (0x11CACA960) and so does its card manager.
+pub const CARD_DETECT_PIN: u32 = 176;
 /// SD host controller and the Cadence NAND controller with its DMA block.
 pub const SDHCI_BASE: u64 = 0x1983_0000;
 pub const SDHCI_LEN: u64 = 0x4000;
@@ -242,6 +263,7 @@ pub const I2C_FIRST_IRQ: u32 = 268;
 /// - Pin 2 (the application's GPIO 2) high: the key scan at 0x11CACB3B0
 ///   treats it low for over a second as a fault and raises message 0x4A.
 pub const CAMERA_PIN_LEVELS: &[(u32, bool)] = &[
+    (CARD_DETECT_PIN, true),
     (TOUCH_INT_PIN, true),
     (2, true),
     (CONTROL_DIAL_PULSE_PIN, true),
@@ -383,6 +405,8 @@ pub struct Status {
     pub unmapped_accesses: usize,
     /// What the camera's real-time clock reads.
     pub clock: ClockTime,
+    /// A card is in the slot.
+    pub card: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -391,7 +415,7 @@ enum Event {
 }
 
 /// First bytes of a saved state; the last one is the format version.
-const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x02";
+const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x03";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedCore {
@@ -416,6 +440,7 @@ struct SavedMachine {
     pins: PinInputs,
     console: Blob,
     bus: BusState,
+    card: Option<Blob>,
 }
 
 /// Cycles each core runs before the machine moves to the next one.
@@ -459,6 +484,8 @@ pub struct Machine {
     touch: SharedTouchLink,
     /// The battery voltage the ADCs measure.
     battery: SharedBattery,
+    /// The SD card slot.
+    slot: SharedSlot,
     /// Pin levels to drive later, as (cycle, pin, high): dial detents.
     pin_changes: std::collections::VecDeque<(Cycles, u32, bool)>,
     /// How far the current run goes; idle skips stop there.
@@ -542,6 +569,7 @@ struct Wiring<'a> {
     pins: &'a SharedPinInputs,
     touch: &'a SharedTouchLink,
     battery: &'a SharedBattery,
+    slot: &'a SharedSlot,
     cpu_hz: u64,
 }
 
@@ -555,6 +583,7 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         pins,
         touch,
         battery,
+        slot,
         cpu_hz,
     } = wiring;
     bus.map_memory("dram", DRAM_BASE, Memory::sparse_ram(DRAM_SIZE as usize))
@@ -674,6 +703,24 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
         )),
     )
     .expect("pmc-adc");
+    let sd1_window = DmaWindow::default();
+    bus.map_device(
+        "sd1",
+        SD1_BASE,
+        SD1_LEN,
+        Box::new(
+            Sdhci::new("sd1", SD1_CONFIG, slot.clone(), lines.clone(), SD1_IRQ)
+                .with_dma_map(Box::new(crate::devices::WindowMap(sd1_window.clone()))),
+        ),
+    )
+    .expect("sd1");
+    bus.map_device(
+        "sd1-dma-window",
+        SD1_DMA_WINDOW,
+        8,
+        Box::new(NandDmaWindow::named("sd1-dma-window", sd1_window)),
+    )
+    .expect("sd1-dma-window");
     // An unnamed block at 0x17170000 whose results the application reads
     // as 64 detection entries (0x11CCE4AE0). Writing bit 13 of +0x2000
     // starts it and the application waits for the bit to clear.
@@ -861,6 +908,7 @@ impl Machine {
         let pins: SharedPinInputs = Arc::new(Mutex::new(PinInputs::default()));
         let touch = SharedTouchLink::default();
         let battery = crate::devices::power::shared_battery(InputState::default().battery);
+        let slot = SharedSlot::default();
         map_hardware(
             &mut bus,
             Wiring {
@@ -872,6 +920,7 @@ impl Machine {
                 pins: &pins,
                 touch: &touch,
                 battery: &battery,
+                slot: &slot,
                 cpu_hz: config.cpu_hz,
             },
         );
@@ -892,6 +941,7 @@ impl Machine {
             pins,
             touch,
             battery,
+            slot,
             pin_changes: std::collections::VecDeque::new(),
             horizon: Cycles::MAX,
         }
@@ -995,6 +1045,8 @@ impl Machine {
                 pins.set(*pin, *high);
             }
         }
+        // Buttons already held and a card already in.
+        self.drive_button_pins();
         self.bus.unmap("nand");
         self.bus.unmap("nand-dma-window");
         let window = DmaWindow::default();
@@ -1316,6 +1368,13 @@ impl Machine {
                     .to_vec(),
             ),
             bus: self.bus.save_state()?,
+            card: self
+                .slot
+                .lock()
+                .map_err(|_| lock("slot"))?
+                .as_ref()
+                .map(|card| card.save_state().map(Blob))
+                .transpose()?,
         };
         let mut out = STATE_MAGIC.to_vec();
         out.extend(novem_core::state::encode(&saved)?);
@@ -1347,6 +1406,11 @@ impl Machine {
                 self.config.cpu_hz
             )));
         }
+        let card = saved
+            .card
+            .as_ref()
+            .map(|blob| SdCard::load_state(&blob.0))
+            .transpose()?;
         self.bus.load_state(&saved.bus)?;
         for (core, state) in self.cores.iter_mut().zip(&saved.cores) {
             core.cpu.load_state(&state.cpu.0)?;
@@ -1370,6 +1434,9 @@ impl Machine {
         }
         if let Ok(mut console) = self.console.lock() {
             console.replace(saved.console.0);
+        }
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = card;
         }
         self.core_control.take_releases();
         self.core_control.take_chip_reset();
@@ -1546,6 +1613,10 @@ impl Machine {
             EXPOSURE_COMP_PIN,
             !self.input.is_pressed(Button::ExposureComp),
         );
+        if pins.get(CARD_DETECT_PIN).is_some() {
+            let card_in = self.slot.lock().is_ok_and(|slot| slot.is_some());
+            pins.set(CARD_DETECT_PIN, !card_in);
+        }
     }
 
     /// Queues one low pulse on the control dial's pin per detent, with the
@@ -1639,7 +1710,13 @@ impl Machine {
             regions: self.bus.regions(),
             unmapped_accesses: self.bus.unmapped_count(),
             clock: self.clock(),
+            card: self.slot.lock().is_ok_and(|slot| slot.is_some()),
         }
+    }
+
+    /// Emulated cycles per second.
+    pub fn cpu_hz(&self) -> u64 {
+        self.config.cpu_hz
     }
 
     /// Runs one LCD frame worth of emulated time.
@@ -1688,6 +1765,25 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// Puts a card in the slot, replacing any that was there.
+    pub fn insert_card(&mut self, card: SdCard) -> Option<SdCard> {
+        let old = self.slot.lock().ok()?.replace(card);
+        self.drive_button_pins();
+        old
+    }
+
+    /// Takes the card out of the slot.
+    pub fn eject_card(&mut self) -> Option<SdCard> {
+        let card = self.slot.lock().ok()?.take();
+        self.drive_button_pins();
+        card
+    }
+
+    /// The card slot, to read a card's blocks while the machine runs.
+    pub fn card_slot(&self) -> SharedSlot {
+        self.slot.clone()
     }
 
     /// Sets the sub-microcontroller's real-time clock, which keeps running
@@ -2001,6 +2097,9 @@ mod tests {
             .bus_mut()
             .write_u32(DRAM_BASE + 0x100, 0xCAFE)
             .unwrap();
+        let mut store = novem_core::sd::SparseStore::new(4096);
+        novem_core::sd::BlockStore::write_block(&mut store, 7, &[0x77; 512]);
+        machine.insert_card(SdCard::new(Box::new(store)));
         let bytes = machine.save_state().unwrap();
 
         let mut other = Machine::default();
@@ -2008,6 +2107,13 @@ mod tests {
         assert!(other.input().is_pressed(Button::QuickMenu));
         assert_eq!(other.status().frames, 1);
         assert_eq!(other.bus_mut().read_u32(DRAM_BASE + 0x100).unwrap(), 0xCAFE);
+        let slot = other.card_slot();
+        let mut slot = slot.lock().unwrap();
+        let mut block = [0u8; 512];
+        let card = slot.as_mut().expect("the card comes back with the state");
+        card.store_mut().read_block(7, &mut block);
+        assert_eq!(block, [0x77; 512]);
+        drop(slot);
         assert!(other.load_state(&bytes[1..]).is_err());
     }
 

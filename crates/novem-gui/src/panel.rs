@@ -58,6 +58,16 @@ pub struct CardView<'a> {
     pub fresh: Option<(&'a str, f64)>,
     /// A copy is running.
     pub copying: bool,
+    pub slot: Slot,
+}
+
+/// Where the card is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    In,
+    Out,
+    /// Out to pick up changed files, on its way back in.
+    Swapping,
 }
 
 /// Something clicked in the panel, for the app to carry out.
@@ -323,6 +333,22 @@ fn card_section(ui: &mut Ui, card: &CardView<'_>, now: f64, asks: &mut Vec<Ask>)
     });
     ui.label(RichText::new(short_path(card.root)).small().weak())
         .on_hover_text(card.root.display().to_string());
+    ui.horizontal(|ui| match card.slot {
+        Slot::In => {
+            ui.label(RichText::new("● In the camera").small().color(GREEN));
+        }
+        Slot::Out => {
+            ui.label(RichText::new("○ Not in the camera").small().weak());
+        }
+        Slot::Swapping => {
+            ui.spinner();
+            ui.label(
+                RichText::new("Putting the card back in with the new files…")
+                    .small()
+                    .weak(),
+            );
+        }
+    });
     if let Some(error) = card.error {
         ui.label(RichText::new(error).small().color(RED));
     }

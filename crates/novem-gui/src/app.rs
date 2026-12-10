@@ -17,6 +17,8 @@ use eframe::egui::{
     TextureOptions, Ui, pos2, vec2,
 };
 use novem_core::Framebuffer;
+use novem_core::sd::SdCard;
+use novem_s9::card_image;
 use novem_s9::{
     Button, ClockTime, InputEvent, InputState, Machine, Monitor, RunState, ShutterStage, Status,
     private,
@@ -69,13 +71,28 @@ struct Published {
 #[derive(Debug)]
 struct Emulation {
     events: Sender<InputEvent>,
+    cards: Sender<CardJob>,
     published: Arc<Mutex<Published>>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
+/// Card work for the emulation thread, which owns the slot.
+#[derive(Debug)]
+enum CardJob {
+    /// Put this card in. Its files go back to the folder when it comes out.
+    Insert(SdCard, PathBuf),
+    /// Take the card out and hand it back with its folder.
+    Eject(Sender<Option<(SdCard, PathBuf)>>),
+}
+
 impl Emulation {
-    fn spawn(mut machine: Machine) -> Self {
+    /// Starts the emulator on `machine`, with `card` already in the slot.
+    fn spawn(mut machine: Machine, card: Option<(SdCard, PathBuf)>) -> Self {
+        let (cards, jobs) = channel();
+        if let Some(card) = card {
+            let _ = cards.send(CardJob::Insert(card.0, card.1));
+        }
         let (events, inbox) = channel();
         let published = Arc::new(Mutex::new(Published {
             status: machine.status(),
@@ -90,10 +107,11 @@ impl Emulation {
         let flag = Arc::clone(&stop);
         let handle = thread::Builder::new()
             .name("novem-emulation".to_owned())
-            .spawn(move || emulate(&mut machine, &inbox, &shared, &flag))
+            .spawn(move || emulate(&mut machine, &inbox, &jobs, &shared, &flag))
             .expect("emulation thread");
         Self {
             events,
+            cards,
             published,
             stop,
             handle: Some(handle),
@@ -113,11 +131,14 @@ impl Drop for Emulation {
 fn emulate(
     machine: &mut Machine,
     inbox: &Receiver<InputEvent>,
+    jobs: &Receiver<CardJob>,
     published: &Arc<Mutex<Published>>,
     stop: &AtomicBool,
 ) {
     let mut refreshed = Instant::now();
+    let mut home = None;
     while !stop.load(Ordering::Relaxed) {
+        take_card_jobs(machine, jobs, &mut home);
         for event in inbox.try_iter() {
             if matches!(event, InputEvent::Power(true)) {
                 let mut out = published.lock().expect("published");
@@ -135,6 +156,24 @@ fn emulate(
         if refreshed.elapsed() >= REFRESH {
             refresh(machine, published);
             refreshed = Instant::now();
+        }
+    }
+    // What the camera wrote goes back to the card's folder.
+    if let (Some(mut card), Some(folder)) = (machine.eject_card(), home) {
+        let _ = card_image::sync_to_folder(card.store_mut(), &folder);
+    }
+}
+
+fn take_card_jobs(machine: &mut Machine, jobs: &Receiver<CardJob>, home: &mut Option<PathBuf>) {
+    for job in jobs.try_iter() {
+        match job {
+            CardJob::Insert(card, folder) => {
+                machine.insert_card(card);
+                *home = Some(folder);
+            }
+            CardJob::Eject(reply) => {
+                let _ = reply.send(machine.eject_card().zip(home.take()));
+            }
         }
     }
 }
@@ -294,7 +333,8 @@ impl NovemApp {
                 self.firmware = Some(loaded.describe());
                 self.storage.installed = loaded.installed.is_some();
                 machine.set_clock(host_clock());
-                self.core = Core::Running(Emulation::spawn(*machine));
+                let card = self.storage.card_for_boot();
+                self.core = Core::Running(Emulation::spawn(*machine, card));
                 self.send(InputEvent::Power(true), 0.0);
             }
             Err(LoadError::Missing) => self.core = Core::Idle(machine),
@@ -592,7 +632,7 @@ impl NovemApp {
                         // The card is for updating firmware that's already
                         // in; before that, the install card is the way in.
                         card: if running {
-                            self.storage.card_view()
+                            self.storage.card_view(status.card)
                         } else {
                             None
                         },
@@ -1229,20 +1269,60 @@ mod tests {
             let bin = s9_update(TYPE_VERBATIM);
             std::fs::write(&download, zipped("S9___V22.bin", &bin)).unwrap();
             let mut rig = rig(dir.path());
-            rig.app.core = Core::Running(Emulation::spawn(Machine::default()));
+            rig.app.core = Core::Running(Emulation::spawn(Machine::default(), None));
             assert!(!rig.app.setup_visible());
 
             rig.drop_files(&[download]);
             rig.until("copied", |app| {
                 app.storage
-                    .card_view()
+                    .card_view(true)
                     .is_some_and(|card| !card.copying && !card.entries.is_empty())
             });
-            let card = rig.app.storage.card_view().unwrap();
+            let card = rig.app.storage.card_view(true).unwrap();
             assert_eq!(card.entries[0].name, "S9___V22.bin");
             assert_eq!(card.fresh.map(|(name, _)| name), Some("S9___V22.bin"));
             assert!(card.root.join("S9___V22.bin").is_file());
             assert!(rig.app.panel_open, "the panel opens to show the card");
+        }
+
+        #[test]
+        fn the_card_goes_back_in_with_new_files_and_its_files_come_home() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut rig = rig(dir.path());
+            let folder = rig.app.storage.card_view(true).unwrap().root.to_owned();
+            std::fs::create_dir_all(&folder).unwrap();
+            let machine = Machine::default();
+            let slot = machine.card_slot();
+            let card = rig.app.storage.card_for_boot();
+            assert!(card.is_some());
+            rig.app.core = Core::Running(Emulation::spawn(machine, card));
+            rig.until("the card is in", |app| app.status().card);
+
+            std::fs::write(folder.join("NEW.TXT"), b"from the host").unwrap();
+            rig.until("the card is back in", |app| {
+                app.storage.swap.is_none()
+                    && app.status().card
+                    && app
+                        .storage
+                        .seated
+                        .as_ref()
+                        .is_some_and(|seated| seated.iter().any(|e| e.name == "NEW.TXT"))
+            });
+            let seen = tempfile::tempdir().unwrap();
+            {
+                let mut slot = slot.lock().unwrap();
+                let card = slot.as_mut().expect("a card in the slot");
+                card_image::sync_to_folder(card.store_mut(), seen.path()).unwrap();
+            }
+            assert!(seen.path().join("NEW.TXT").is_file(), "the camera sees it");
+
+            // A file the camera wrote goes to the folder when it stops.
+            let written = tempfile::tempdir().unwrap();
+            std::fs::write(written.path().join("P1000001.JPG"), b"photo").unwrap();
+            let store = card_image::build(written.path()).unwrap();
+            slot.lock().unwrap().replace(SdCard::new(Box::new(store)));
+            rig.app.shut_down(0.0);
+            assert!(folder.join("P1000001.JPG").is_file());
         }
 
         /// Drops Panasonic's download on an empty camera and checks that it
@@ -1347,13 +1427,13 @@ mod tests {
                 (
                     "card",
                     Box::new(|app| {
-                        let card = app.storage.card_view().unwrap().root.to_owned();
+                        let card = app.storage.card_view(true).unwrap().root.to_owned();
                         std::fs::create_dir_all(card.join("DCIM")).unwrap();
                         std::fs::write(card.join("S9___V21.bin"), s9_update(TYPE_VERBATIM))
                             .unwrap();
                         std::fs::write(card.join("S9___V20.bin"), s9_update(TYPE_VERBATIM))
                             .unwrap();
-                        app.core = Core::Running(Emulation::spawn(Machine::default()));
+                        app.core = Core::Running(Emulation::spawn(Machine::default(), None));
                         app.firmware = Some("DC-S9 2.1 · 7 images".to_owned());
                         app.storage.installed = true;
                     }),
@@ -1403,7 +1483,7 @@ mod tests {
             let files = rig.app.storage.files().unwrap();
             std::fs::create_dir_all(files.flash().parent().unwrap()).unwrap();
             std::fs::write(files.flash(), [0u8; 16]).unwrap();
-            rig.app.core = Core::Running(Emulation::spawn(Machine::default()));
+            rig.app.core = Core::Running(Emulation::spawn(Machine::default(), None));
             rig.app.storage.installed = true;
             rig.app.send(InputEvent::Power(true), 0.0);
 

@@ -31,7 +31,7 @@ pub use gic::{Gic, Requester, requester_value};
 pub use gpio::{GpioBlock, PinInputs, SharedPinInputs};
 pub use gpu::{Gc355, NullPipe, VgPipe};
 pub use i2c::{I2cController, I2cSlave};
-pub use nand::{DmaWindow, NandController, NandDmaWindow};
+pub use nand::{DmaWindow, NandController, NandDmaWindow, WindowMap};
 pub use pmc_adc::PmcAdc;
 pub use power::{PowerIc, SharedBattery};
 pub use pro::Pro;

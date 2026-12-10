@@ -10,6 +10,7 @@ pub mod irq;
 pub mod memory;
 pub mod sched;
 pub mod sd;
+pub mod sdhci;
 pub mod state;
 pub mod video;
 

@@ -10,6 +10,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::state::{self, Blob, StateError, StateResult};
+
 pub const BLOCK: usize = 512;
 
 /// Where the card keeps its blocks.
@@ -17,6 +19,12 @@ pub trait BlockStore: Send + std::fmt::Debug {
     fn blocks(&self) -> u64;
     fn read_block(&mut self, lba: u64, out: &mut [u8; BLOCK]);
     fn write_block(&mut self, lba: u64, data: &[u8; BLOCK]);
+    /// The blocks for a saved state, in the form
+    /// [`SparseStore::load_state`] reads. Stores that can't do this make
+    /// the save fail.
+    fn save_state(&self) -> StateResult<Vec<u8>> {
+        Err(StateError::Unsupported("the card's block store".to_owned()))
+    }
 }
 
 /// The card's answer to a command.
@@ -74,6 +82,20 @@ const OCR_CCS: u32 = 1 << 30;
 /// 2.7 to 3.6 V.
 const OCR_VOLTAGES: u32 = 0x00FF_8000;
 
+#[derive(Serialize, Deserialize)]
+struct SavedCard {
+    state: CardState,
+    rca: u16,
+    app_cmd: bool,
+    errors: u32,
+    bus_width_4: bool,
+    high_speed: bool,
+    preset_count: Option<u32>,
+    transfer: Phase,
+    identity: Identity,
+    store: Blob,
+}
+
 #[derive(Debug)]
 pub struct SdCard {
     store: Box<dyn BlockStore>,
@@ -91,7 +113,7 @@ pub struct SdCard {
 }
 
 /// What the card says about itself in the CID.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub manufacturer: u8,
     pub oem: [u8; 2],
@@ -141,6 +163,40 @@ impl SdCard {
 
     pub fn bus_width_4(&self) -> bool {
         self.bus_width_4
+    }
+
+    /// The card's registers, state and blocks, for a saved machine.
+    pub fn save_state(&self) -> StateResult<Vec<u8>> {
+        state::encode(&SavedCard {
+            state: self.state,
+            rca: self.rca,
+            app_cmd: self.app_cmd,
+            errors: self.errors,
+            bus_width_4: self.bus_width_4,
+            high_speed: self.high_speed,
+            preset_count: self.preset_count,
+            transfer: self.transfer.clone(),
+            identity: self.identity.clone(),
+            store: Blob(self.store.save_state()?),
+        })
+    }
+
+    /// A card from [`SdCard::save_state`], with its blocks in a
+    /// [`SparseStore`].
+    pub fn load_state(bytes: &[u8]) -> StateResult<Self> {
+        let saved: SavedCard = state::decode(bytes)?;
+        Ok(Self {
+            store: Box::new(SparseStore::load_state(&saved.store.0)?),
+            state: saved.state,
+            rca: saved.rca,
+            app_cmd: saved.app_cmd,
+            errors: saved.errors,
+            bus_width_4: saved.bus_width_4,
+            high_speed: saved.high_speed,
+            preset_count: saved.preset_count,
+            transfer: saved.transfer,
+            identity: saved.identity,
+        })
     }
 
     /// Power cycle: back to the idle state.
@@ -608,6 +664,20 @@ impl SparseStore {
     pub fn used(&self) -> impl Iterator<Item = (u64, &[u8; BLOCK])> {
         self.data.iter().map(|(lba, block)| (*lba, block.as_ref()))
     }
+
+    /// Reads what [`BlockStore::save_state`] wrote.
+    pub fn load_state(bytes: &[u8]) -> StateResult<Self> {
+        let (blocks, lbas, data): (u64, Vec<u64>, Blob) = state::decode(bytes)?;
+        if data.0.len() != lbas.len() * BLOCK {
+            return Err(StateError::Format("card blocks cut short".to_owned()));
+        }
+        let mut store = Self::new(blocks);
+        let (blocks, _) = data.0.as_chunks::<BLOCK>();
+        for (lba, block) in lbas.into_iter().zip(blocks) {
+            store.data.insert(lba, Box::new(*block));
+        }
+        Ok(store)
+    }
 }
 
 impl BlockStore for SparseStore {
@@ -631,6 +701,15 @@ impl BlockStore for SparseStore {
         } else {
             self.data.insert(lba, Box::new(*data));
         }
+    }
+
+    fn save_state(&self) -> StateResult<Vec<u8>> {
+        let lbas: Vec<u64> = self.data.keys().copied().collect();
+        let mut data = Vec::with_capacity(lbas.len() * BLOCK);
+        for block in self.data.values() {
+            data.extend_from_slice(block.as_ref());
+        }
+        state::encode(&(self.blocks, lbas, Blob(data)))
     }
 }
 
@@ -720,6 +799,23 @@ mod tests {
         assert_eq!(card.command(41, 0), Response::None, "ACMD41 without CMD55");
         let status = short(card.command(13, rca));
         assert_ne!(status & STATUS_ILLEGAL_COMMAND, 0);
+    }
+
+    #[test]
+    fn a_saved_card_comes_back_selected_and_with_its_blocks() {
+        let mut card = card();
+        let rca = identify(&mut card);
+        card.command(7, rca);
+        card.command(24, 42);
+        card.write_data(&[0x5A; BLOCK]);
+
+        let mut back = SdCard::load_state(&card.save_state().unwrap()).unwrap();
+        assert_eq!(back.blocks(), card.blocks());
+        let status = short(back.command(13, rca));
+        assert_eq!((status >> 9) & 0xF, CardState::Transfer as u32);
+        back.command(17, 42);
+        assert_eq!(back.read_data().unwrap(), vec![0x5A; BLOCK]);
+        assert!(SdCard::load_state(&[1, 2, 3]).is_err());
     }
 
     #[test]

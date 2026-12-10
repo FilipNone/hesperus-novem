@@ -49,7 +49,7 @@ pub fn build(folder: &Path) -> io::Result<SparseStore> {
 /// Copies what the camera wrote back into `folder`: new folders and files,
 /// and files whose contents changed. Nothing in the folder is deleted.
 /// Returns how many files were written.
-pub fn sync_to_folder(store: &mut SparseStore, folder: &Path) -> io::Result<usize> {
+pub fn sync_to_folder(store: &mut dyn BlockStore, folder: &Path) -> io::Result<usize> {
     let mut disk = Partition::new(store, PARTITION_START, CARD_BLOCKS - PARTITION_START);
     let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new())?;
     fs::create_dir_all(folder)?;
@@ -118,14 +118,14 @@ fn write_mbr(store: &mut SparseStore) {
 
 /// A byte stream over a run of blocks, for the FAT library.
 struct Partition<'a> {
-    store: &'a mut SparseStore,
+    store: &'a mut dyn BlockStore,
     first: u64,
     len: u64,
     pos: u64,
 }
 
 impl<'a> Partition<'a> {
-    fn new(store: &'a mut SparseStore, first: u64, blocks: u64) -> Self {
+    fn new(store: &'a mut dyn BlockStore, first: u64, blocks: u64) -> Self {
         Self {
             store,
             first,
