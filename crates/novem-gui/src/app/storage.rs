@@ -240,9 +240,11 @@ impl NovemApp {
             }
         }
         // Files the camera wrote are in the folder now; they don't count
-        // as a change.
+        // as a change. A folder picked meanwhile still needs its swap.
         self.storage.rescan(now);
-        self.storage.seated = Some(self.storage.entries.clone());
+        if self.storage.seated.is_some() {
+            self.storage.seated = Some(self.storage.entries.clone());
+        }
     }
 
     fn finish_copy(&mut self, now: f64) {
@@ -284,6 +286,8 @@ impl NovemApp {
                 match Card::choose(&files, path) {
                     Ok(card) => {
                         self.storage.card = Some(card);
+                        // The camera gets the new folder's card.
+                        self.storage.seated = None;
                         self.storage
                             .say("That folder is the SD card now", GOOD, now);
                     }
