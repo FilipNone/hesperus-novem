@@ -351,6 +351,14 @@ pub const GPU_IDENTITY: &[(u64, u32)] = &[
 /// `IM_RDMA`: three channels 0x400 apart, each with a trigger at +0x100
 /// that `IM_RDMA_Init` (0x11D3E3B50) wants stopped.
 pub const RDMA_BASE: u64 = 0x164C_0000;
+/// `IM_RSZ`, the resizer: its units up to the second auto-kick unit at
+/// 0x1643_2000, and GIC interrupt 171.
+pub const RSZ_BASE: u64 = 0x1642_0000;
+pub const RSZ_LEN: u64 = 0x1_3000;
+pub const RSZ_IRQ: u32 = 171;
+/// How long a resize takes, in milliseconds. Not measured: about what a
+/// frame takes at half a gigapixel a second.
+const RSZ_JOB_MS: u64 = 2;
 pub const RDMA_LEN: u64 = 0x1000;
 /// The address converters (`iefw:[addrconv]` in `app_image`), from the
 /// base table at 0x10F9D34F8: sixteen instances from 0x16640000. Port n's
@@ -734,6 +742,18 @@ fn map_hardware(bus: &mut Bus, wiring: Wiring<'_>) {
             .reset_value(trigger, 2)
             .rule(trigger, Rule::OnWrite(|v| if v & 3 == 1 { 1 } else { 2 }));
     }
+    bus.map_device(
+        "rsz",
+        RSZ_BASE,
+        RSZ_LEN,
+        Box::new(crate::devices::Resizer::new(
+            "rsz",
+            lines.clone(),
+            RSZ_IRQ,
+            cpu_hz * RSZ_JOB_MS / 1000,
+        )),
+    )
+    .expect("rsz");
     bus.map_device("rdma", RDMA_BASE, RDMA_LEN, Box::new(rdma))
         .expect("rdma");
     let mut addrconv = RegisterFile::new("addrconv");
