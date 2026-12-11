@@ -7,13 +7,15 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use eframe::egui::{
-    Align2, Color32, FontId, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId,
-    Ui, Vec2, epaint::Vertex, pos2, vec2,
+    Color32, Id, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, Ui, Vec2,
+    epaint::Vertex, pos2, vec2,
 };
-use novem_s9::{Button, Dial, Monitor, RunState, ShutterStage};
+use novem_s9::{Dial, Monitor, RunState, ShutterStage};
 
+use super::finish::Finish;
 use super::geom::{self, Kind, Reg, Spot};
 use super::monitor::{self, Look, Skin};
+use super::plain::{self, Pen};
 use super::skin::Textures;
 use super::space::{Layout, Side, View, v3};
 use super::{Camera, Control, Scene, Target, pill};
@@ -22,9 +24,6 @@ pub const GLOW: Color32 = Color32::from_rgb(0x6c, 0xb8, 0xff);
 const AMBER: Color32 = Color32::from_rgb(0xff, 0xbf, 0x00);
 const RED: Color32 = Color32::from_rgb(0xff, 0x30, 0x30);
 const BODY: Color32 = Color32::from_rgb(0x1d, 0x1e, 0x20);
-const KEY: Color32 = Color32::from_rgb(0x15, 0x16, 0x17);
-const RIM: Color32 = Color32::from_rgb(0x30, 0x31, 0x34);
-const PRINT: Color32 = Color32::from_rgb(0xd8, 0xd9, 0xdc);
 const GLASS: Color32 = Color32::from_rgb(0x1a, 0x20, 0x2b);
 
 #[derive(Debug)]
@@ -32,6 +31,8 @@ pub struct Frame<'a> {
     pub layout: &'a Layout,
     pub scene: &'a Scene<'a>,
     pub textures: Option<&'a Textures>,
+    /// Generated paint and leather for the plain drawing.
+    pub finish: Option<&'a Finish>,
     /// Photo opacity while it fades in.
     pub photo: f32,
     pub hovered: Option<Target>,
@@ -61,6 +62,16 @@ impl Frame<'_> {
         }
     }
 
+    /// Draws the plain body under the photos as they fade in.
+    fn pen<'p>(&'p self, p: &'p Painter, view: &'p View) -> Pen<'p> {
+        Pen {
+            p,
+            view,
+            finish: self.finish,
+            alpha: 1.0 - self.photo,
+        }
+    }
+
     fn photo_tex(&self, side: Side) -> Option<(TextureId, &'static Reg)> {
         let t = self.textures.filter(|_| self.photo > 0.0)?;
         Some(match side {
@@ -77,7 +88,7 @@ pub fn paint(ui: &Ui, f: &Frame<'_>) {
     for side in [Side::Rear, Side::Top] {
         let view = f.layout.view(side);
         if f.photo < 1.0 {
-            plain_body(painter, view);
+            plain::body(&f.pen(painter, view), side);
         }
         let full = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         if let Some((tex, reg)) = f.photo_tex(side) {
@@ -146,6 +157,7 @@ fn photo_rect(view: &View, reg: &Reg) -> Rect {
 
 fn look(f: &Frame<'_>) -> Look {
     let t = f.textures.filter(|_| f.photo > 0.5);
+    let plain = f.finish.filter(|_| t.is_none());
     let full = [
         pos2(0.0, 0.0),
         pos2(1.0, 0.0),
@@ -159,21 +171,27 @@ fn look(f: &Frame<'_>) -> Look {
         pos2(1.0, 0.0),
     ];
     Look {
-        display: t.map(|t| Skin {
-            texture: t.display.id(),
-            uv: full,
-            lit_normal: v3(0.0, 0.0, 1.0),
-        }),
+        display: t
+            .map(|t| t.display.id())
+            .or(plain.map(|p| p.display.id()))
+            .map(|texture| Skin {
+                texture,
+                uv: full,
+                lit_normal: v3(0.0, 0.0, 1.0),
+            }),
         display_open: t.map(|t| Skin {
             texture: t.display_open.id(),
             uv: turned,
             lit_normal: v3(0.0, 0.0, 1.0),
         }),
-        back: t.map(|t| Skin {
-            texture: t.back.id(),
-            uv: full,
-            lit_normal: v3(0.0, 0.0, 1.0),
-        }),
+        back: t
+            .map(|t| t.back.id())
+            .or(plain.map(|p| p.back.id()))
+            .map(|texture| Skin {
+                texture,
+                uv: full,
+                lit_normal: v3(0.0, 0.0, 1.0),
+            }),
         rest: None,
         arm_closed: t.map(|t| Skin {
             texture: t.arm_closed.id(),
@@ -196,20 +214,26 @@ fn look(f: &Frame<'_>) -> Look {
             lit_normal: v3(0.0, 1.0, 0.0),
         }),
         panel: BODY,
-        edge: Color32::from_rgb(0x12, 0x12, 0x13),
+        edge: if plain.is_some() {
+            Color32::from_rgb(0x3a, 0x3b, 0x3e)
+        } else {
+            Color32::from_rgb(0x12, 0x12, 0x13)
+        },
         glass: GLASS,
+        grain: plain.map(|p| p.grain(false)),
     }
 }
 
 fn part(ui: &Ui, p: &Painter, f: &Frame<'_>, i: usize, spot: &Spot) {
     let view = f.layout.view(spot.side);
+    let pen = f.pen(p, view);
     let input = f.scene.input;
     let id = Id::unique(("novem-part", i));
     let tex = f.photo_tex(spot.side);
     match spot.kind {
         Kind::Press(b) => {
             let t = ui.animate_bool_with_time(id, input.is_pressed(b), 0.08);
-            press(p, view, spot, tex, t, GLOW, f.photo);
+            press(&pen, spot, tex, t, GLOW, f.photo);
         }
         Kind::Shutter => {
             let half = ui.animate_bool_with_time(
@@ -223,7 +247,7 @@ fn part(ui: &Ui, p: &Painter, f: &Frame<'_>, i: usize, spot: &Spot) {
                 0.08,
             );
             let ring = AMBER.lerp_to_gamma(RED, full);
-            press(p, view, spot, tex, 0.5 * half + 0.5 * full, ring, f.photo);
+            press(&pen, spot, tex, 0.5 * half + 0.5 * full, ring, f.photo);
         }
         Kind::Ring {
             dial,
@@ -232,7 +256,7 @@ fn part(ui: &Ui, p: &Painter, f: &Frame<'_>, i: usize, spot: &Spot) {
         } => {
             let settled = dial_count(input, dial) as f32 * detent;
             let angle = f.dial_angle(ui, id, spot, settled, detent, 0.12);
-            ring(p, view, spot, tex, angle, knurl, f.photo);
+            ring(&pen, spot, tex, angle, knurl, f.photo);
         }
         Kind::Edge {
             dial,
@@ -242,21 +266,21 @@ fn part(ui: &Ui, p: &Painter, f: &Frame<'_>, i: usize, spot: &Spot) {
         } => {
             let settled = dial_count(input, dial) as f32 * detent;
             let angle = f.dial_angle(ui, id, spot, settled, detent, 0.12);
-            edge(p, view, spot, tex, angle, knurl, f.photo);
+            edge(&pen, spot, tex, angle, knurl, false, f.photo);
         }
         Kind::ModeEdge { knurl, .. } => {
             let settled = mode_angle(f.scene.mode_steps);
             let angle = f.dial_angle(ui, id, spot, settled, geom::MODE_DIAL.step, 0.2);
-            edge(p, view, spot, tex, angle, knurl, f.photo);
+            edge(&pen, spot, tex, angle, knurl, true, f.photo);
         }
         Kind::ModeDisc => {
             let settled = mode_angle(f.scene.mode_steps);
             let angle = f.dial_angle(ui, id, spot, settled, geom::MODE_DIAL.step, 0.2);
-            mode_disc(p, view, spot, tex, angle, f.photo);
+            mode_disc(&pen, spot, tex, angle, f.photo);
         }
         Kind::Lever => {
             let t = ui.animate_bool_with_time(id, input.power, 0.18);
-            lever(p, view, f.textures.filter(|_| f.photo > 0.0), t, f.photo);
+            lever(&pen, f.textures.filter(|_| f.photo > 0.0), t, f.photo);
         }
     }
 }
@@ -315,20 +339,20 @@ fn wheel_mesh(
 }
 
 fn press(
-    p: &Painter,
-    view: &View,
+    pen: &Pen<'_>,
     spot: &Spot,
     tex: Option<(TextureId, &Reg)>,
     t: f32,
     glow: Color32,
     photo: f32,
 ) {
+    let (p, view) = (pen.p, pen.view);
+    if photo < 1.0 {
+        plain::key(pen, spot, t);
+    }
     match spot.shape {
         geom::Shape::Circle { c, r } => {
             let centre = view.at(c.0, c.1);
-            if photo < 1.0 {
-                plain_key(p, view, spot, t, 1.0 - photo);
-            }
             if t <= 0.01 {
                 return;
             }
@@ -350,41 +374,36 @@ fn press(
                 Stroke::new(view.len(0.6), glow.gamma_multiply(0.8 * t)),
             );
         }
-        geom::Shape::Sector { .. } => {
-            if photo < 1.0 {
-                plain_key(p, view, spot, t, 1.0 - photo);
-            }
-            if t > 0.01 {
-                let outline = spot.shape.outline(view);
-                p.add(Shape::convex_polygon(
-                    outline.clone(),
-                    Color32::from_black_alpha((120.0 * t) as u8),
-                    Stroke::NONE,
-                ));
-                p.add(Shape::closed_line(
-                    outline,
-                    Stroke::new(view.len(0.4), glow.gamma_multiply(0.8 * t)),
-                ));
-            }
+        geom::Shape::Sector { .. } if t > 0.01 => {
+            let outline = spot.shape.outline(view);
+            p.add(Shape::convex_polygon(
+                outline.clone(),
+                Color32::from_black_alpha((120.0 * t) as u8),
+                Stroke::NONE,
+            ));
+            p.add(Shape::closed_line(
+                outline,
+                Stroke::new(view.len(0.4), glow.gamma_multiply(0.8 * t)),
+            ));
         }
         _ => {}
     }
 }
 
 fn ring(
-    p: &Painter,
-    view: &View,
+    pen: &Pen<'_>,
     spot: &Spot,
     tex: Option<(TextureId, &Reg)>,
     angle: f32,
     knurl: f32,
     photo: f32,
 ) {
+    let (p, view) = (pen.p, pen.view);
     let geom::Shape::Ring { c, r0, r1 } = spot.shape else {
         return;
     };
     if photo < 1.0 {
-        plain_ring(p, view, c, r0, r1, angle, knurl, 1.0 - photo);
+        plain::ring(pen, spot, angle, knurl);
     }
     let Some((tex, reg)) = tex else { return };
     let offset = angle.rem_euclid(knurl);
@@ -405,21 +424,23 @@ fn ring(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn edge(
-    p: &Painter,
-    view: &View,
+    pen: &Pen<'_>,
     spot: &Spot,
     tex: Option<(TextureId, &Reg)>,
     angle: f32,
     knurl: f32,
+    diamond: bool,
     photo: f32,
 ) {
+    let (p, view) = (pen.p, pen.view);
     let geom::Shape::Rect { a, b } = spot.shape else {
         return;
     };
     let rect = view.rect(a.0, a.1, b.0, b.1);
     if photo < 1.0 {
-        plain_edge(p, rect, angle, knurl, 1.0 - photo);
+        plain::edge(pen, spot, angle, knurl, diamond);
     }
     let Some((tex, reg)) = tex else { return };
     let offset = angle.rem_euclid(knurl).to_radians();
@@ -453,19 +474,13 @@ fn edge(
     p.add(mesh);
 }
 
-fn mode_disc(
-    p: &Painter,
-    view: &View,
-    spot: &Spot,
-    tex: Option<(TextureId, &Reg)>,
-    angle: f32,
-    photo: f32,
-) {
+fn mode_disc(pen: &Pen<'_>, spot: &Spot, tex: Option<(TextureId, &Reg)>, angle: f32, photo: f32) {
+    let (p, view) = (pen.p, pen.view);
     let geom::Shape::Circle { c, r } = spot.shape else {
         return;
     };
     if photo < 1.0 {
-        plain_mode(p, view, c, r, angle, 1.0 - photo);
+        plain::mode_disc(pen, c, r, angle);
     }
     let Some((tex, reg)) = tex else { return };
     if angle.abs() < 1e-3 {
@@ -485,11 +500,12 @@ fn mode_disc(
     );
 }
 
-fn lever(p: &Painter, view: &View, textures: Option<&Textures>, on: f32, photo: f32) {
+fn lever(pen: &Pen<'_>, textures: Option<&Textures>, on: f32, photo: f32) {
+    let (p, view) = (pen.p, pen.view);
     let l = &geom::LEVER;
     let angle = l.off + (l.on - l.off) * on;
     if photo < 1.0 {
-        plain_lever(p, view, angle, 1.0 - photo);
+        plain::lever(pen, angle);
     }
     let Some(t) = textures else { return };
     if on <= 1e-3 {
@@ -620,191 +636,5 @@ fn truncate(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_owned(),
-    }
-}
-
-// Plain drawing, used until the photos load or when they're missing.
-
-fn plain_body(p: &Painter, view: &View) {
-    for (a, b, radius, color) in geom::outline(view.side) {
-        let rect = view.rect(a.0, a.1, b.0, b.1);
-        p.rect_filled(rect, view.len(*radius), *color);
-    }
-}
-
-fn plain_key(p: &Painter, view: &View, spot: &Spot, t: f32, alpha: f32) {
-    let fill = KEY
-        .lerp_to_gamma(Color32::BLACK, 0.4 * t)
-        .gamma_multiply(alpha);
-    match spot.shape {
-        geom::Shape::Circle { c, r } => {
-            let centre = view.at(c.0, c.1);
-            p.circle_filled(centre, view.len(r), fill);
-            p.circle_stroke(
-                centre,
-                view.len(r),
-                Stroke::new(view.len(0.3), RIM.gamma_multiply(alpha)),
-            );
-            let ink = PRINT.gamma_multiply(alpha);
-            let u = view.len(r);
-            match spot.kind {
-                Kind::Press(Button::Playback) => {
-                    let pts = vec![
-                        centre + vec2(-0.3, -0.38) * u,
-                        centre + vec2(-0.3, 0.38) * u,
-                        centre + vec2(0.4, 0.0) * u,
-                    ];
-                    p.add(Shape::convex_polygon(pts, ink, Stroke::NONE));
-                }
-                Kind::Press(Button::VideoRec) => {
-                    p.circle_filled(
-                        centre,
-                        u * 0.72,
-                        Color32::from_rgb(0xd4, 0x2a, 0x2a).gamma_multiply(alpha),
-                    );
-                }
-                Kind::Press(Button::CancelDelete) => {
-                    let stroke = Stroke::new(view.len(0.35), ink);
-                    let arc: Vec<Pos2> = (0..=12)
-                        .map(|k| {
-                            let a = (-150.0 + 240.0 * k as f32 / 12.0_f32).to_radians();
-                            centre + Vec2::angled(a) * u * 0.42
-                        })
-                        .collect();
-                    let tip = arc[0];
-                    p.add(Shape::line(arc, stroke));
-                    p.line_segment([tip, tip + vec2(0.0, 0.3) * u], stroke);
-                    p.line_segment([tip, tip + vec2(0.3, 0.05) * u], stroke);
-                }
-                _ => {
-                    if let Some(text) = spot.label {
-                        p.text(
-                            centre,
-                            Align2::CENTER_CENTER,
-                            text,
-                            FontId::proportional(u * 0.55),
-                            ink,
-                        );
-                    }
-                }
-            }
-        }
-        geom::Shape::Sector { .. } => {
-            let outline = spot.shape.outline(view);
-            p.add(Shape::convex_polygon(
-                outline,
-                fill,
-                Stroke::new(view.len(0.2), RIM.gamma_multiply(alpha)),
-            ));
-            if let Some(text) = spot.label {
-                p.text(
-                    spot.shape.centre(view),
-                    Align2::CENTER_CENTER,
-                    text,
-                    FontId::proportional(view.len(2.0)),
-                    PRINT.gamma_multiply(alpha),
-                );
-            }
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plain_ring(
-    p: &Painter,
-    view: &View,
-    c: (f32, f32),
-    r0: f32,
-    r1: f32,
-    angle: f32,
-    knurl: f32,
-    alpha: f32,
-) {
-    let centre = view.at(c.0, c.1);
-    let mid = view.len((r0 + r1) / 2.0);
-    p.circle_stroke(
-        centre,
-        mid,
-        Stroke::new(view.len(r1 - r0), KEY.gamma_multiply(alpha)),
-    );
-    let n = (360.0 / knurl).round() as usize;
-    for k in 0..n {
-        let a = (k as f32 * knurl + angle).to_radians();
-        let d = Vec2::angled(a);
-        p.line_segment(
-            [
-                centre + d * view.len(r0 + 0.3),
-                centre + d * view.len(r1 - 0.3),
-            ],
-            Stroke::new(view.len(0.25), RIM.gamma_multiply(alpha)),
-        );
-    }
-}
-
-fn plain_edge(p: &Painter, rect: Rect, angle: f32, knurl: f32, alpha: f32) {
-    p.rect_filled(rect, rect.height() * 0.2, KEY.gamma_multiply(alpha));
-    let n = (180.0 / knurl).round() as usize;
-    for k in 0..=n {
-        let phi = (k as f32 * knurl - 90.0 + angle.rem_euclid(knurl)).to_radians();
-        if phi.abs() >= FRAC_PI_2 {
-            continue;
-        }
-        let x = rect.center().x + phi.sin() * rect.width() / 2.0;
-        p.line_segment(
-            [pos2(x, rect.top() + 1.0), pos2(x, rect.bottom() - 1.0)],
-            Stroke::new(1.0, RIM.gamma_multiply(alpha * phi.cos())),
-        );
-    }
-}
-
-fn plain_mode(p: &Painter, view: &View, c: (f32, f32), r: f32, angle: f32, alpha: f32) {
-    let centre = view.at(c.0, c.1);
-    p.circle_filled(centre, view.len(r), KEY.gamma_multiply(alpha));
-    p.circle_stroke(
-        centre,
-        view.len(r),
-        Stroke::new(view.len(0.4), RIM.gamma_multiply(alpha)),
-    );
-    let d = &geom::MODE_DIAL;
-    for (k, mode) in novem_s9::ModeDial::ALL.iter().enumerate() {
-        let a = (d.label_angle[k] + angle).to_radians();
-        let at = centre + Vec2::angled(a) * view.len(d.label_radius);
-        p.text(
-            at,
-            Align2::CENTER_CENTER,
-            mode.short(),
-            FontId::proportional(view.len(2.2)),
-            PRINT.gamma_multiply(alpha),
-        );
-    }
-    let mark = Vec2::angled(d.index_angle.to_radians());
-    let m0 = centre + mark * view.len(r + 1.2);
-    p.line_segment(
-        [m0, m0 + mark * view.len(1.6)],
-        Stroke::new(view.len(0.6), PRINT.gamma_multiply(alpha)),
-    );
-}
-
-fn plain_lever(p: &Painter, view: &View, angle: f32, alpha: f32) {
-    let l = &geom::LEVER;
-    let (a, b) = geom::TOP.mm(l.pivot);
-    let centre = view.at(a, b);
-    let d = Vec2::angled(angle.to_radians());
-    let from = centre + d * view.len(l.reach.0);
-    let to = centre + d * view.len(l.reach.1);
-    p.line_segment(
-        [from, to],
-        Stroke::new(view.len(2.6), KEY.gamma_multiply(alpha)),
-    );
-    for (text, at) in [("ON", l.on), ("OFF", l.off)] {
-        let pos = centre + Vec2::angled(at.to_radians()) * view.len(l.reach.1 + 3.0);
-        p.text(
-            pos,
-            Align2::CENTER_CENTER,
-            text,
-            FontId::proportional(view.len(2.0)),
-            PRINT.gamma_multiply(alpha),
-        );
     }
 }

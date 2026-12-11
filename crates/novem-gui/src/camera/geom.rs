@@ -9,7 +9,7 @@
 
 use std::f32::consts::TAU;
 
-use eframe::egui::{Color32, Pos2, Rect, Vec2, pos2, vec2};
+use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 use novem_s9::{Button, Dial, ModeDial};
 
 use super::Control;
@@ -133,6 +133,11 @@ pub const OPEN: Reg = Reg {
 
 /// Monitor corner radius, millimetres.
 pub const PANEL_RADIUS: f32 = rear_len(19.3);
+
+/// The black frame round the glass in the rear photo, and its corner
+/// radius in pixels.
+pub const BEZEL_PX: Rect = Rect::from_min_max(pos2(148.0, 381.5), pos2(709.0, 765.0));
+pub const BEZEL_RADIUS: f32 = 10.0;
 
 /// Monitor in the rear photo: outline x 115.0-717.9, y 377.3-771.3; glass
 /// x 176.5-651.8, y 416.3-734.9. Mirroring it onto the swung-out photo puts
@@ -544,7 +549,7 @@ pub const SPOTS: &[Spot] = &[
         MENU_SET.0,
         MENU_SET.1,
         MENU_SET.2,
-        "MENU\nSET",
+        "MENU\n/SET",
     ),
     pad(Button::Up, 225.0, 315.0, "ISO"),
     pad(Button::Right, 315.0, 45.0, "WB"),
@@ -686,8 +691,6 @@ pub struct LeverGeom {
     /// labels sit 16° apart.
     pub off: f32,
     pub on: f32,
-    /// Inner and outer reach from the pivot in mm, for the plain drawing.
-    pub reach: (f32, f32),
 }
 
 pub const LEVER: LeverGeom = LeverGeom {
@@ -704,7 +707,6 @@ pub const LEVER: LeverGeom = LeverGeom {
     pivot: pos2(MODE.0, MODE.1),
     off: 34.5,
     on: 18.5,
-    reach: (top_len(150.0), top_len(196.0)),
 };
 
 impl LeverGeom {
@@ -753,31 +755,677 @@ pub fn top_extent() -> Extent {
     }
 }
 
-/// A rounded box of the plain body: min, max, corner radius, colour.
-pub type PlainBox = ((f32, f32), (f32, f32), f32, Color32);
+// The plain drawing: outlines traced on the photos, in their pixels, with
+// what each surface is made of.
 
-const BODY: Color32 = Color32::from_rgb(0x21, 0x21, 0x22);
-const MOUNT: Color32 = Color32::from_rgb(0x2e, 0x2e, 0x2f);
-const SHOE: Color32 = Color32::from_rgb(0x37, 0x37, 0x39);
+/// Which photo an outline was traced on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Photo {
+    Rear,
+    Top,
+    /// The rear with the monitor swung out, for the recess behind it.
+    Open,
+}
 
-const REAR_PLAIN: [PlainBox; 2] = [
-    (rear(313.5, 261.5), rear(467.0, 224.7), 0.5, SHOE),
-    (rear(41.5, 773.0), rear(957.5, 228.4), 3.0, BODY),
-];
-
-const TOP_PLAIN: [PlainBox; 3] = [
-    (top(283.5, 766.3), top(1268.0, 661.9), 1.5, MOUNT),
-    (top(72.2, 1297.5), top(1926.9, 766.3), 6.7, BODY),
-    (top(632.5, 1216.5), top(931.5, 966.5), 0.5, SHOE),
-];
-
-/// Plain body boxes in plane mm, back to front.
-pub fn outline(side: Side) -> &'static [PlainBox] {
-    match side {
-        Side::Rear => &REAR_PLAIN,
-        Side::Top => &TOP_PLAIN,
+impl Photo {
+    pub fn reg(self) -> &'static Reg {
+        match self {
+            Self::Rear => &REAR,
+            Self::Top => &TOP,
+            Self::Open => &OPEN,
+        }
     }
 }
+
+/// An outline in photo pixels. Polygon points carry their corner radius.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Outline {
+    Poly(&'static [(f32, f32, f32)]),
+    Line(&'static [(f32, f32, f32)]),
+    Circle((f32, f32), f32),
+    /// Part of a circle, degrees clockwise from +x.
+    Arc((f32, f32), f32, f32, f32),
+}
+
+impl Outline {
+    pub fn closed(&self) -> bool {
+        !matches!(self, Self::Line(_) | Self::Arc(..))
+    }
+
+    /// The outline in photo pixels, corners rounded and arcs split.
+    pub fn px(&self) -> Vec<Pos2> {
+        let arc = |c: (f32, f32), r: f32, from: f32, to: f32| {
+            let n = ((to - from).abs() / 6.0).ceil().max(2.0) as usize;
+            (0..=n).map(move |k| {
+                let a = (from + (to - from) * k as f32 / n as f32).to_radians();
+                pos2(c.0, c.1) + Vec2::angled(a) * r
+            })
+        };
+        match *self {
+            Self::Poly(pts) => fillet(pts, true),
+            Self::Line(pts) => fillet(pts, false),
+            Self::Circle(c, r) => {
+                let mut v: Vec<Pos2> = arc(c, r, 0.0, 360.0).collect();
+                v.pop();
+                v
+            }
+            Self::Arc(c, r, from, to) => arc(c, r, from, to).collect(),
+        }
+    }
+}
+
+/// Rounds each corner with its radius, cutting it short where the
+/// neighbouring edges are too short to hold it.
+fn fillet(pts: &[(f32, f32, f32)], closed: bool) -> Vec<Pos2> {
+    let n = pts.len();
+    let mut out = Vec::with_capacity(n * 4);
+    for (i, &(x, y, r)) in pts.iter().enumerate() {
+        let p = pos2(x, y);
+        let end = !closed && (i == 0 || i == n - 1);
+        if r <= 0.0 || end {
+            out.push(p);
+            continue;
+        }
+        let (ax, ay, _) = pts[(i + n - 1) % n];
+        let (bx, by, _) = pts[(i + 1) % n];
+        let (a, b) = (pos2(ax, ay) - p, pos2(bx, by) - p);
+        let (u, v) = (a.normalized(), b.normalized());
+        let half = u.dot(v).clamp(-1.0, 1.0).acos() / 2.0;
+        if !(1e-3..std::f32::consts::FRAC_PI_2 - 1e-3).contains(&half) {
+            out.push(p);
+            continue;
+        }
+        let d = (r / half.tan()).min(a.length() / 2.0).min(b.length() / 2.0);
+        let r = d * half.tan();
+        let centre = p + (u + v).normalized() * (r / half.sin());
+        let (t1, t2) = (p + u * d - centre, p + v * d - centre);
+        let a0 = t1.angle();
+        let sweep = (t2.angle() - a0 + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+        let k = ((sweep.abs().to_degrees() / 10.0).ceil() as usize).max(2);
+        out.extend((0..=k).map(|j| centre + Vec2::angled(a0 + sweep * j as f32 / k as f32) * r));
+    }
+    out
+}
+
+/// What a surface is, for how it's painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Surface {
+    /// Crinkle paint, its brightness at the top and the bottom of the shape.
+    Paint(f32, f32),
+    Leather,
+    /// Bare metal at a brightness from 0 to 1.
+    Metal(f32),
+    /// Smooth black plastic.
+    Plastic,
+    /// An opening into the body.
+    Hole,
+    /// A status lamp, off.
+    Lamp,
+    /// White print.
+    Ink,
+    /// A line where two panels meet.
+    Seam,
+    /// A rounded-over edge catching the light.
+    Crease,
+    /// A strap lug's loop: thickness in photo pixels, then brightness as
+    /// for `Metal`.
+    Loop(f32, f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relief {
+    Flat,
+    Raised,
+    Sunk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Part {
+    pub photo: Photo,
+    pub outline: Outline,
+    pub surface: Surface,
+    pub relief: Relief,
+    /// Brightness across the part from left to right, as (fraction,
+    /// factor) stops, for round surfaces reflecting the studio lights.
+    pub sheen: &'static [(f32, f32)],
+}
+
+impl Part {
+    const fn sheen(self, sheen: &'static [(f32, f32)]) -> Self {
+        Self { sheen, ..self }
+    }
+
+    /// The outline in plane millimetres.
+    pub fn mm(&self) -> Vec<(f32, f32)> {
+        let reg = self.photo.reg();
+        self.outline.px().into_iter().map(|p| reg.mm(p)).collect()
+    }
+}
+
+const fn part(photo: Photo, outline: Outline, surface: Surface, relief: Relief) -> Part {
+    Part {
+        photo,
+        outline,
+        surface,
+        relief,
+        sheen: &[],
+    }
+}
+
+const fn seam(photo: Photo, pts: &'static [(f32, f32, f32)]) -> Part {
+    part(photo, Line(pts), Surface::Seam, Flat)
+}
+
+/// A rounded box in photo pixels.
+macro_rules! rounded {
+    ($x0:expr, $y0:expr, $x1:expr, $y1:expr, $r:expr) => {
+        Outline::Poly(&[
+            ($x0, $y0, $r),
+            ($x1, $y0, $r),
+            ($x1, $y1, $r),
+            ($x0, $y1, $r),
+        ])
+    };
+}
+
+use Outline::{Arc, Circle, Line, Poly};
+use Photo::{Open, Rear, Top};
+use Relief::{Flat, Raised, Sunk};
+use Surface::{Crease, Hole, Ink, Lamp, Leather, Metal, Paint, Plastic};
+
+/// The rear silhouette. The top steps down 20 px where the mode dial
+/// starts.
+const REAR_BODY: &[(f32, f32, f32)] = &[
+    (41.5, 773.0, 14.0),
+    (41.5, 229.0, 6.0),
+    (572.0, 229.0, 4.0),
+    (592.0, 249.0, 4.0),
+    (957.5, 249.0, 7.0),
+    (957.5, 773.0, 14.0),
+];
+
+/// The top plate seen from behind, down to the seam above the rear face.
+const REAR_SHOULDER: &[(f32, f32, f32)] = &[
+    (41.5, 263.0, 0.0),
+    (41.5, 229.0, 6.0),
+    (572.0, 229.0, 4.0),
+    (592.0, 249.0, 4.0),
+    (957.5, 249.0, 7.0),
+    (957.5, 263.0, 0.0),
+];
+
+/// The monitor's footprint, the edge of the recess it closes into.
+const RECESS: &[(f32, f32, f32)] = &[
+    (115.0, 377.3, 19.3),
+    (717.9, 377.3, 19.3),
+    (717.9, 771.3, 19.3),
+    (115.0, 771.3, 19.3),
+];
+
+/// Back to front. The thumb rest is a raised block with a leather inlay;
+/// the column on the left carries the monitor's hinge.
+const REAR_PARTS: &[Part] = &[
+    part(
+        Rear,
+        rounded!(8.0, 293.0, 42.0, 306.0, 6.0),
+        Metal(0.28),
+        Raised,
+    ),
+    part(
+        Rear,
+        rounded!(957.0, 293.0, 990.0, 306.0, 6.0),
+        Metal(0.28),
+        Raised,
+    ),
+    part(Rear, Poly(REAR_BODY), Paint(1.0, 0.92), Raised),
+    part(Rear, Poly(REAR_SHOULDER), Paint(1.45, 0.95), Flat),
+    seam(Rear, &[(42.0, 263.0, 0.0), (957.0, 263.0, 0.0)]),
+    part(
+        Rear,
+        Line(&[(44.0, 250.0, 0.0), (578.0, 250.0, 0.0)]),
+        Crease,
+        Flat,
+    ),
+    part(Rear, Poly(RECESS), Surface::Seam, Flat),
+    part(
+        Open,
+        rounded!(660.0, 170.0, 698.0, 500.0, 3.0),
+        Paint(0.8, 0.8),
+        Sunk,
+    ),
+    part(
+        Open,
+        Arc((630.8, 337.5), 177.2, -62.7, 62.7),
+        Surface::Seam,
+        Flat,
+    ),
+    part(Open, Circle((1213.0, 165.0), 9.0), Paint(1.3, 1.1), Raised),
+    part(Open, Circle((1213.0, 510.0), 9.0), Paint(1.3, 1.1), Raised),
+    seam(
+        Rear,
+        &[
+            (726.0, 264.0, 0.0),
+            (726.0, 372.0, 9.0),
+            (957.0, 372.0, 0.0),
+        ],
+    ),
+    part(
+        Rear,
+        Line(&[(904.0, 268.0, 0.0), (904.0, 371.0, 0.0)]),
+        Crease,
+        Flat,
+    ),
+    part(
+        Rear,
+        rounded!(742.0, 278.0, 898.0, 368.0, 7.0),
+        Leather,
+        Sunk,
+    ),
+    part(
+        Rear,
+        rounded!(44.0, 288.0, 68.0, 387.0, 7.0),
+        Paint(1.2, 1.0),
+        Raised,
+    ),
+    seam(Rear, &[(60.0, 306.0, 0.0), (60.0, 370.0, 0.0)]),
+    // The hinge: two round knuckles on the body and the monitor's flat leaf
+    // between them.
+    part(
+        Rear,
+        rounded!(44.0, 400.0, 111.0, 506.0, 2.0),
+        Paint(1.15, 1.0),
+        Raised,
+    ),
+    part(
+        Rear,
+        rounded!(46.0, 506.0, 110.0, 631.0, 2.0),
+        Paint(0.95, 0.9),
+        Raised,
+    ),
+    part(
+        Rear,
+        rounded!(44.0, 631.0, 111.0, 756.0, 2.0),
+        Paint(1.15, 1.0),
+        Raised,
+    ),
+    part(
+        Rear,
+        Line(&[(76.0, 404.0, 0.0), (76.0, 502.0, 0.0)]),
+        Crease,
+        Flat,
+    ),
+    part(
+        Rear,
+        Line(&[(76.0, 635.0, 0.0), (76.0, 752.0, 0.0)]),
+        Crease,
+        Flat,
+    ),
+    seam(Rear, &[(948.0, 482.0, 0.0), (948.0, 652.0, 0.0)]),
+    part(Rear, rounded!(256.0, 316.0, 289.0, 322.0, 3.0), Hole, Sunk),
+    part(Rear, rounded!(255.0, 329.0, 288.0, 335.0, 3.0), Hole, Sunk),
+    part(Rear, Circle((824.9, 726.5), 4.0), Lamp, Flat),
+    part(
+        Rear,
+        Circle((CONTROL_DIAL.0, CONTROL_DIAL.1), 47.6),
+        Hole,
+        Flat,
+    ),
+    part(
+        Rear,
+        Circle((CONTROL_DIAL.0, CONTROL_DIAL.1), 46.4),
+        Plastic,
+        Raised,
+    ),
+    // The hot shoe's rails end-on, and the mode dial's lever behind them.
+    part(
+        Rear,
+        rounded!(313.0, 224.0, 345.0, 262.0, 3.0),
+        Metal(0.24),
+        Raised,
+    ),
+    part(
+        Rear,
+        rounded!(436.0, 224.0, 468.0, 262.0, 3.0),
+        Metal(0.24),
+        Raised,
+    ),
+    part(Rear, rounded!(318.0, 229.0, 340.0, 250.0, 2.0), Hole, Sunk),
+    part(Rear, rounded!(441.0, 229.0, 463.0, 250.0, 2.0), Hole, Sunk),
+    part(
+        Rear,
+        rounded!(322.0, 250.0, 366.0, 262.0, 1.0),
+        Metal(0.42),
+        Flat,
+    ),
+    part(
+        Rear,
+        rounded!(413.0, 250.0, 458.0, 262.0, 1.0),
+        Metal(0.42),
+        Flat,
+    ),
+    part(
+        Rear,
+        Line(&[(345.0, 248.0, 0.0), (436.0, 248.0, 0.0)]),
+        Crease,
+        Flat,
+    ),
+    part(
+        Rear,
+        Poly(&[
+            (703.0, 252.0, 0.0),
+            (703.0, 229.0, 3.0),
+            (733.0, 226.0, 3.0),
+            (740.0, 236.0, 3.0),
+            (740.0, 252.0, 0.0),
+        ]),
+        Plastic,
+        Raised,
+    ),
+];
+
+/// The top view's outline. The ends nearly mirror each other down to the
+/// grip; the monitor's hinge column sticks out at the bottom left.
+const TOP_BODY: &[(f32, f32, f32)] = &[
+    (107.0, 1348.0, 22.0),
+    (100.0, 1259.0, 0.0),
+    (86.0, 1094.0, 0.0),
+    (76.0, 1040.0, 0.0),
+    (72.2, 990.0, 0.0),
+    (74.0, 930.0, 0.0),
+    (84.0, 878.0, 10.0),
+    (104.0, 836.0, 20.0),
+    (132.0, 803.0, 20.0),
+    (170.0, 777.0, 20.0),
+    (225.0, 766.0, 0.0),
+    (1774.0, 766.0, 0.0),
+    (1829.0, 777.0, 20.0),
+    (1867.0, 803.0, 20.0),
+    (1895.0, 836.0, 20.0),
+    (1915.0, 878.0, 10.0),
+    (1925.0, 930.0, 0.0),
+    (1926.9, 990.0, 0.0),
+    (1916.0, 1080.0, 0.0),
+    (1908.0, 1164.0, 0.0),
+    (1899.0, 1202.0, 0.0),
+    (1885.0, 1240.0, 0.0),
+    (1866.0, 1280.0, 14.0),
+    (1838.0, 1314.0, 10.0),
+    (1786.0, 1312.0, 10.0),
+    (1748.0, 1275.0, 14.0),
+    (1704.0, 1261.0, 10.0),
+    (1472.0, 1261.0, 10.0),
+    (1430.0, 1297.5, 4.0),
+    (250.0, 1297.5, 0.0),
+    (247.0, 1348.0, 4.0),
+];
+
+/// The raised top plate; the body around it is the lower shoulder.
+const TOP_DECK: &[(f32, f32, f32)] = &[
+    (84.0, 1100.0, 0.0),
+    (74.0, 1040.0, 0.0),
+    (72.2, 990.0, 0.0),
+    (74.0, 930.0, 0.0),
+    (84.0, 878.0, 10.0),
+    (104.0, 836.0, 20.0),
+    (132.0, 803.0, 20.0),
+    (170.0, 777.0, 20.0),
+    (225.0, 766.0, 0.0),
+    (1774.0, 766.0, 0.0),
+    (1829.0, 777.0, 20.0),
+    (1867.0, 803.0, 20.0),
+    (1895.0, 836.0, 20.0),
+    (1915.0, 878.0, 10.0),
+    (1925.0, 930.0, 0.0),
+    (1926.9, 990.0, 0.0),
+    (1916.0, 1080.0, 0.0),
+    (1902.0, 1150.0, 30.0),
+    (1880.0, 1190.0, 30.0),
+    (1830.0, 1212.0, 0.0),
+    (1165.0, 1213.0, 0.0),
+    (1150.0, 1199.0, 0.0),
+    (160.0, 1198.0, 70.0),
+];
+
+/// The hot shoe's slot, where the deck shows through the plate.
+const SHOE_SLOT: &[(f32, f32, f32)] = &[
+    (764.0, 1018.0, 0.0),
+    (764.0, 1032.0, 0.0),
+    (728.0, 1072.0, 30.0),
+    (728.0, 1148.0, 0.0),
+    (737.0, 1158.0, 9.0),
+    (728.0, 1168.0, 0.0),
+    (728.0, 1215.0, 0.0),
+    (832.0, 1215.0, 0.0),
+    (832.0, 1168.0, 0.0),
+    (823.0, 1158.0, 9.0),
+    (832.0, 1148.0, 0.0),
+    (832.0, 1072.0, 30.0),
+    (797.0, 1032.0, 0.0),
+    (797.0, 1018.0, 0.0),
+];
+
+/// Back to front: lugs and the lens mount behind the body, then the deck
+/// and what sits on it.
+const TOP_PARTS: &[Part] = &[
+    part(
+        Top,
+        Line(&[
+            (110.0, 850.0, 0.0),
+            (38.0, 850.0, 20.0),
+            (22.0, 1033.0, 22.0),
+            (110.0, 1033.0, 0.0),
+        ]),
+        Surface::Loop(28.0, 0.26),
+        Flat,
+    ),
+    part(
+        Top,
+        Line(&[
+            (1889.1, 850.0, 0.0),
+            (1961.1, 850.0, 20.0),
+            (1977.1, 1033.0, 22.0),
+            (1889.1, 1033.0, 0.0),
+        ]),
+        Surface::Loop(28.0, 0.26),
+        Flat,
+    ),
+    part(
+        Top,
+        Poly(&[
+            (300.0, 684.0, 0.0),
+            (322.0, 662.0, 6.0),
+            (1230.0, 662.0, 6.0),
+            (1252.0, 684.0, 0.0),
+        ]),
+        Metal(0.62),
+        Flat,
+    )
+    .sheen(&[
+        (0.0, 1.3),
+        (0.1, 0.7),
+        (0.27, 1.15),
+        (0.5, 0.75),
+        (0.75, 1.35),
+        (0.9, 0.95),
+        (1.0, 0.85),
+    ]),
+    part(
+        Top,
+        rounded!(1062.0, 645.0, 1094.0, 663.0, 3.0),
+        Metal(0.7),
+        Raised,
+    ),
+    part(
+        Top,
+        Poly(&[
+            (285.0, 766.0, 0.0),
+            (285.0, 697.0, 10.0),
+            (297.0, 684.0, 0.0),
+            (1262.0, 684.0, 0.0),
+            (1262.0, 766.0, 0.0),
+        ]),
+        Paint(1.1, 0.9),
+        Flat,
+    )
+    // Column means of the photo: dark ends, highlights at 27 % and 79 %.
+    .sheen(&[
+        (0.0, 0.5),
+        (0.12, 0.6),
+        (0.27, 1.8),
+        (0.42, 0.85),
+        (0.6, 0.6),
+        (0.79, 2.3),
+        (0.9, 1.1),
+        (1.0, 0.6),
+    ]),
+    part(
+        Top,
+        Poly(&[
+            (1262.0, 766.0, 0.0),
+            (1262.0, 701.0, 0.0),
+            (1346.0, 701.0, 8.0),
+            (1356.0, 711.0, 0.0),
+            (1356.0, 766.0, 0.0),
+        ]),
+        Paint(1.2, 1.0),
+        Raised,
+    ),
+    part(Top, Poly(TOP_BODY), Paint(0.85, 0.8), Raised),
+    part(Top, Poly(TOP_DECK), Paint(1.08, 1.0), Raised),
+    seam(Top, &[(1152.0, 768.0, 0.0), (1152.0, 1199.0, 0.0)]),
+    part(Top, rounded!(636.0, 840.0, 689.0, 850.0, 5.0), Hole, Sunk),
+    part(Top, rounded!(869.0, 840.0, 924.0, 851.0, 5.5), Hole, Sunk),
+    part(Top, rounded!(626.0, 958.0, 936.0, 1215.0, 2.0), Hole, Sunk),
+    part(
+        Top,
+        rounded!(688.0, 968.0, 872.0, 1215.0, 0.0),
+        Metal(0.30),
+        Flat,
+    ),
+    part(Top, Poly(SHOE_SLOT), Paint(1.0, 1.0), Sunk),
+    part(
+        Top,
+        Poly(&[
+            (762.0, 1024.0, 0.0),
+            (762.0, 982.0, 17.0),
+            (797.0, 982.0, 17.0),
+            (797.0, 1024.0, 0.0),
+        ]),
+        Metal(0.36),
+        Raised,
+    ),
+    part(Top, Circle((779.5, 996.0), 9.0), Hole, Sunk),
+    part(
+        Top,
+        rounded!(632.0, 962.0, 688.0, 1198.0, 5.0),
+        Metal(0.22),
+        Raised,
+    ),
+    part(
+        Top,
+        rounded!(872.0, 962.0, 931.0, 1198.0, 5.0),
+        Metal(0.22),
+        Raised,
+    ),
+    part(
+        Top,
+        rounded!(1081.0, 1058.0, 1118.0, 1072.0, 7.0),
+        Ink,
+        Flat,
+    ),
+    part(Top, Circle((1302.0, 841.0), 7.0), Lamp, Flat),
+    part(
+        Top,
+        Poly(&[
+            (1450.0, 1080.0, 0.0),
+            (1490.0, 1085.0, 4.0),
+            (1502.0, 1097.0, 4.0),
+            (1497.0, 1135.0, 8.0),
+            (1478.0, 1172.0, 8.0),
+            (1462.0, 1192.0, 4.0),
+            (1420.0, 1197.0, 4.0),
+            (1400.0, 1186.0, 0.0),
+            (1408.6, 1172.0, 0.0),
+            (1425.6, 1151.0, 0.0),
+            (1438.9, 1127.4, 0.0),
+            (1447.9, 1102.8, 0.0),
+        ]),
+        Paint(0.45, 0.35),
+        Sunk,
+    ),
+];
+
+pub fn parts(side: Side) -> &'static [Part] {
+    match side {
+        Side::Rear => REAR_PARTS,
+        Side::Top => TOP_PARTS,
+    }
+}
+
+/// Printing that isn't a button's own label.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Print {
+    /// Lettering and its cap height in photo pixels.
+    Text(&'static str, f32),
+    Trash,
+    FocalPlane,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub photo: Photo,
+    pub at: (f32, f32),
+    pub print: Print,
+}
+
+const REAR_MARKS: &[Mark] = &[Mark {
+    photo: Rear,
+    at: (747.0, 708.0),
+    print: Print::Trash,
+}];
+
+const TOP_MARKS: &[Mark] = &[
+    Mark {
+        photo: Top,
+        at: (1539.0, 1126.5),
+        print: Print::Text("ON", 27.0),
+    },
+    Mark {
+        photo: Top,
+        at: (1516.5, 1191.5),
+        print: Print::Text("OFF", 27.0),
+    },
+    Mark {
+        photo: Top,
+        at: (1833.0, 956.0),
+        print: Print::FocalPlane,
+    },
+];
+
+pub fn marks(side: Side) -> &'static [Mark] {
+    match side {
+        Side::Rear => REAR_MARKS,
+        Side::Top => TOP_MARKS,
+    }
+}
+
+/// Icons on the left and bottom of the pad, rear px: AF area, drive mode
+/// and self-timer.
+pub const AF_ICON: (f32, f32) = rear(788.8, 574.7);
+pub const DRIVE_ICON: (f32, f32) = rear(818.0, 610.75);
+pub const TIMER_ICON: (f32, f32) = rear(836.5, 612.0);
+
+/// Millimetres per rear photo pixel and per top photo pixel.
+pub const REAR_PX: f32 = rear_len(1.0);
+pub const TOP_PX: f32 = top_len(1.0);
+
+/// Rings of the shutter and front dial from above, measured out from the
+/// centre: cap, collar, the dial's flat top, its bevel, then teeth.
+pub const SHUTTER_CAP: f32 = top_len(61.0);
+pub const FRONT_COLLAR: f32 = top_len(81.0);
+pub const FRONT_BEVEL: (f32, f32) = (top_len(114.0), top_len(120.0));
+/// The mode dial's flat face inside its teeth.
+pub const MODE_FACE: f32 = top_len(134.0);
 
 #[cfg(test)]
 mod tests {

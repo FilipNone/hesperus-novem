@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use eframe::egui::{
-    ClippedPrimitive, Color32, Pos2, TextureFilter, TextureId, TexturesDelta,
+    ClippedPrimitive, Color32, Pos2, TextureFilter, TextureId, TextureWrapMode, TexturesDelta,
     epaint::{ImageData, Primitive, Vertex},
 };
 
@@ -16,6 +16,7 @@ struct Texture {
     size: [usize; 2],
     pixels: Vec<Color32>,
     nearest: bool,
+    repeat: bool,
 }
 
 impl Texture {
@@ -24,8 +25,17 @@ impl Texture {
         let x = uv.x * w as f32 - 0.5;
         let y = uv.y * h as f32 - 0.5;
         let at = |x: i64, y: i64| -> [f32; 4] {
-            let x = x.clamp(0, w as i64 - 1) as usize;
-            let y = y.clamp(0, h as i64 - 1) as usize;
+            let (x, y) = if self.repeat {
+                (
+                    x.rem_euclid(w as i64) as usize,
+                    y.rem_euclid(h as i64) as usize,
+                )
+            } else {
+                (
+                    x.clamp(0, w as i64 - 1) as usize,
+                    y.clamp(0, h as i64 - 1) as usize,
+                )
+            };
             let c = self.pixels[y * w + x];
             [c.r(), c.g(), c.b(), c.a()].map(|v| f32::from(v) / 255.0)
         };
@@ -98,6 +108,7 @@ impl Canvas {
             for d in deltas {
                 let ImageData::Color(image) = &d.image;
                 let nearest = d.options.magnification == TextureFilter::Nearest;
+                let repeat = d.options.wrap_mode == TextureWrapMode::Repeat;
                 match d.pos {
                     None => {
                         self.textures.insert(
@@ -106,6 +117,7 @@ impl Canvas {
                                 size: image.resolution(),
                                 pixels: image.pixels().to_vec(),
                                 nearest,
+                                repeat,
                             },
                         );
                     }

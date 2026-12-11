@@ -5,10 +5,13 @@
 //! product photos when they're in `private/photos`, plainly otherwise.
 
 mod draw;
+mod finish;
 mod geom;
 mod gesture;
 pub mod monitor;
 mod photo;
+mod plain;
+mod print;
 mod skin;
 pub mod space;
 
@@ -145,6 +148,8 @@ impl Target {
 #[derive(Debug)]
 pub struct Camera {
     skin: skin::Skin,
+    /// Paint and leather for the plain drawing, made on first use.
+    finish: Option<finish::Finish>,
     active: Option<Target>,
     turns: HashMap<usize, Turn>,
     shutter: Option<ShutterPress>,
@@ -169,6 +174,7 @@ impl Camera {
     fn with_skin(skin: skin::Skin) -> Self {
         Self {
             skin,
+            finish: None,
             active: None,
             turns: HashMap::new(),
             shutter: None,
@@ -256,12 +262,17 @@ impl Camera {
         let textures = self.skin.poll(ui.ctx()).cloned();
         let fade =
             ui.animate_bool_with_time(Id::unique("novem-skin-fade"), textures.is_some(), 0.4);
+        if fade < 1.0 && self.finish.is_none() {
+            self.finish = Some(finish::Finish::load(ui.ctx()));
+        }
+        let finish = self.finish.as_ref().filter(|_| fade < 1.0);
         draw::paint(
             ui,
             &draw::Frame {
                 layout: &layout,
                 scene,
                 textures: textures.as_ref(),
+                finish,
                 photo: fade,
                 hovered: self.hover_target(ui, &layout, scene.input),
                 active: self.active,

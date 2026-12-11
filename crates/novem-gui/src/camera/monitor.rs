@@ -96,6 +96,9 @@ pub struct Look {
     pub panel: Color32,
     pub edge: Color32,
     pub glass: Color32,
+    /// A tiling texture and the millimetres one tile covers, for the faces
+    /// without a skin.
+    pub grain: Option<(TextureId, f32)>,
 }
 
 /// Corners of a face in the closed pose, clockwise as seen from outside,
@@ -201,6 +204,20 @@ fn quad(painter: &Painter, texture: TextureId, pts: [Pos2; 4], uv: [Pos2; 4], co
 
 const WHITE_UV: [Pos2; 4] = [Pos2::ZERO; 4];
 
+/// Texture and UVs for a face without a skin: the grain laid at its real
+/// size, or plain white.
+fn grained(grain: Option<(TextureId, f32)>, c: &[V3; 4]) -> (TextureId, [Pos2; 4]) {
+    let Some((texture, tile)) = grain else {
+        return (TextureId::default(), WHITE_UV);
+    };
+    let len = |a: V3, b: V3| (a - b).dot(a - b).sqrt() / tile;
+    let (u, v) = (len(c[1], c[0]), len(c[3], c[0]));
+    (
+        texture,
+        [pos2(0.0, 0.0), pos2(u, 0.0), pos2(u, v), pos2(0.0, v)],
+    )
+}
+
 /// Everything needed to draw and hit-test the monitor in one view.
 #[derive(Debug, Clone, Copy)]
 pub struct Projected {
@@ -266,8 +283,8 @@ impl Projected {
         }
         let ((x0, x1), (y0, y1)) = self.arm;
         let z = g.z.1;
-        let pts = [v3(x0, y1, z), v3(x1, y1, z), v3(x1, y0, z), v3(x0, y0, z)]
-            .map(|p| self.view.project(g.place_arm(self.pose, p)));
+        let local = [v3(x0, y1, z), v3(x1, y1, z), v3(x1, y0, z), v3(x0, y0, z)];
+        let pts = local.map(|p| self.view.project(g.place_arm(self.pose, p)));
         // The face that was toward the user turns away past 90°.
         let n = v3(0.0, 0.0, 1.0).about_y(V3::default(), self.pose.swing());
         let (n, skin) = if n.dot(self.view.toward_viewer()) < 0.0 {
@@ -288,13 +305,8 @@ impl Projected {
             }
             None => {
                 let k = relight(n, v3(0.0, 0.0, 1.0));
-                quad(
-                    painter,
-                    TextureId::default(),
-                    pts,
-                    WHITE_UV,
-                    tint(look.edge, k, reveal),
-                );
+                let (texture, uv) = grained(look.grain, &local);
+                quad(painter, texture, pts, uv, tint(look.edge, k, reveal));
             }
         }
     }
@@ -328,13 +340,8 @@ impl Projected {
                     _ => look.edge,
                 };
                 let k = relight(now, v3(0.0, 0.0, 1.0));
-                quad(
-                    painter,
-                    TextureId::default(),
-                    pts,
-                    WHITE_UV,
-                    tint(base, k, alpha),
-                );
+                let (texture, uv) = grained(look.grain, &c);
+                quad(painter, texture, pts, uv, tint(base, k, alpha));
             }
         }
         if face != Face::Display {
