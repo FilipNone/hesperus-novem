@@ -34,6 +34,8 @@ pub struct CoreControl {
     pending_release: AtomicU32,
     /// Set when firmware asked for a whole-chip reset.
     chip_reset: AtomicU32,
+    /// Bit n set while core n sleeps in WFI.
+    wfi: AtomicU32,
 }
 
 pub type SharedCoreControl = Arc<CoreControl>;
@@ -51,6 +53,47 @@ impl CoreControl {
     pub fn take_chip_reset(&self) -> bool {
         self.chip_reset.swap(0, Ordering::Relaxed) != 0
     }
+
+    /// Records which cores sleep in WFI, bit n for core n.
+    pub fn set_wfi(&self, mask: u32) {
+        self.wfi.store(mask, Ordering::Relaxed);
+    }
+}
+
+/// The cluster's WFI status word at 0x0C86A010: bit n is set while core n
+/// sleeps in WFI. Loader1's CPU_ON, AFFINITY_INFO and SYSTEM_OFF read it,
+/// and the application polls it before SYSTEM_OFF until every other core
+/// has parked (`0x11C87C6D0`). Cores held in reset read 0.
+#[derive(Debug)]
+pub struct WfiStatus {
+    control: SharedCoreControl,
+}
+
+impl WfiStatus {
+    pub fn new(control: SharedCoreControl) -> Self {
+        Self { control }
+    }
+}
+
+impl Device for WfiStatus {
+    // The machine works the mask out again after every round.
+    fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, _state: &[u8]) -> novem_core::StateResult<()> {
+        Ok(())
+    }
+
+    fn name(&self) -> &str {
+        "cpu-status"
+    }
+
+    fn read(&mut self, _offset: u64, _size: AccessSize) -> u64 {
+        u64::from(self.control.wfi.load(Ordering::Relaxed))
+    }
+
+    fn write(&mut self, _offset: u64, _size: AccessSize, _value: u64) {}
 }
 
 #[derive(Debug)]

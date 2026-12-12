@@ -186,7 +186,8 @@ fn emulate(
             }
             machine.send(event);
         }
-        if machine.input().power && matches!(machine.run_state(), RunState::Running) {
+        // Running, not the lever: after OFF the camera turns itself off.
+        if machine.powered() && matches!(machine.run_state(), RunState::Running) {
             let _ = machine.run_slice(SLICE);
         } else {
             thread::sleep(IDLE);
@@ -1969,6 +1970,87 @@ mod tests {
         let card = app.storage.card_view(true).unwrap().root.to_owned();
         app.shut_down(0.0);
         assert!(card.join("PRIVATE").is_dir(), "the camera's folders");
+    }
+
+    /// Boots a whole flash image in the GUI, then turns the camera off and
+    /// on with the lever twice. The camera has to turn itself off, and come
+    /// back with something on the LCD. Prints how long each step took.
+    #[test]
+    #[ignore = "needs a whole flash image; slow"]
+    fn firmware_power_cycle() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let found = || firmware::discover(private::find_root(manifest).as_deref());
+        let Some(image) = std::env::var_os("NOVEM_FIRMWARE")
+            .map(PathBuf::from)
+            .or_else(found)
+        else {
+            println!("skipped: set NOVEM_FIRMWARE, or install firmware in the GUI");
+            return;
+        };
+        let ctx = Context::default();
+        let mut app = NovemApp::with_camera(&ctx, Camera::plain());
+        let files = tempfile::tempdir().unwrap();
+        app.storage = Storage::new(Some(files.path().to_owned()));
+        let started = Instant::now();
+        app.boot(&Request {
+            flash: Some(image),
+            ..Request::default()
+        });
+        assert!(app.firmware_error.is_none(), "{:?}", app.firmware_error);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let mut frame = 0u32;
+        let lit = |app: &NovemApp| {
+            let Core::Running(emu) = &app.core else {
+                panic!("not running");
+            };
+            let published = emu.published.lock().unwrap();
+            published
+                .lcd
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[..3] != [0, 0, 0])
+        };
+        // Steps the window until `done`, at most two minutes.
+        let mut until = |app: &mut NovemApp, what: &str, done: &dyn Fn(&NovemApp) -> bool| {
+            let from = Instant::now();
+            while !done(app) {
+                assert!(
+                    from.elapsed() < Duration::from_secs(120),
+                    "{what}: timed out"
+                );
+                assert!(
+                    matches!(app.status().run_state, RunState::Running),
+                    "{what}: {:?}",
+                    app.status().run_state
+                );
+                frame += 1;
+                let input = RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(frame) / 60.0),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| app.frame(ui, None));
+                thread::sleep(Duration::from_millis(20));
+            }
+            println!("{what}: {:.1} s", from.elapsed().as_secs_f64());
+        };
+        until(&mut app, "first boot", &lit);
+        println!(
+            "(boot started {:.1} s ago)",
+            started.elapsed().as_secs_f64()
+        );
+        for round in 1..=2 {
+            app.tap(Action::Power, 0.0);
+            assert!(!app.input.power);
+            until(&mut app, &format!("off {round}"), &|app| {
+                !app.status().powered && !lit(app)
+            });
+            app.tap(Action::Power, 0.0);
+            until(&mut app, &format!("on {round}"), &|app| {
+                app.status().powered && lit(app)
+            });
+        }
     }
 
     /// Instructions a key stays down, and the wait after it before the LCD

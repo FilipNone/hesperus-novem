@@ -307,6 +307,13 @@ impl SystemController {
                     *register = (*register & !frame[3]) | (frame[2] & frame[3]);
                 }
             }
+            // Bulk writes of the same bank, seven bytes at a time; the
+            // application's register cache sends them (0x11CC793C0).
+            0x46..=0x48 => {
+                let first = usize::from(command - 0x46) * 7;
+                let count = (self.registers.len() - first).min(7);
+                self.registers[first..first + count].copy_from_slice(&frame[1..=count]);
+            }
             0x4A => answer[1..21].copy_from_slice(&self.registers),
             0x4B => {
                 if frame[1] == 1 {
@@ -490,5 +497,16 @@ mod tests {
         send(&mut syscon, [0x45, 0x0C, 0xFF, 0x24, 0, 0, 0, 0]);
         let file = send(&mut syscon, [0x4A, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(file[1 + 0x0C], 0x24);
+    }
+
+    #[test]
+    fn bulk_writes_fill_the_bank_seven_bytes_at_a_time() {
+        let mut syscon = SystemController::default();
+        send(&mut syscon, [0x46, 1, 2, 0x82, 0x65, 5, 6, 7]);
+        send(&mut syscon, [0x47, 8, 9, 10, 11, 12, 13, 14]);
+        send(&mut syscon, [0x48, 15, 16, 17, 18, 19, 20, 0xEE]);
+        let file = send(&mut syscon, [0x4A, 0, 0, 0, 0, 0, 0, 0]);
+        let expected: Vec<u8> = [1, 2, 0x82, 0x65].into_iter().chain(5..=20).collect();
+        assert_eq!(file[1..21], expected[..]);
     }
 }

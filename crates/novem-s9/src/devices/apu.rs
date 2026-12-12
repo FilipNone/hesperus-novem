@@ -17,8 +17,12 @@
 //!   +0x6C of the first; 0x1234, 0x5678, 0x9012, 0x3456, 0x7890, 0x5678 at
 //!   +0x160, +0x164C, +0x2528, +0x27B0, +0x297C, +0x67A4 of the second).
 //! - The host then writes 1 to 0x4004 and waits for 0x4008.
+//! - To stop it, the host writes 1 to 0x402C and waits for control +0x3C
+//!   bit 3, the DSP's standby flag, before halting it (0x11C7AF790 and
+//!   0x11C7E4520).
 //!
-//! The model answers that handshake and nothing more: no stabilisation runs.
+//! The model answers those handshakes and nothing more: no stabilisation
+//! runs.
 
 use std::sync::{Arc, Mutex};
 
@@ -34,6 +38,7 @@ const START: usize = 0x4004;
 const STARTED: usize = 0x4008;
 const FIRST_POINTER: usize = 0x400C;
 const SECOND_POINTER: usize = 0x4010;
+const STOP: usize = 0x402C;
 /// Where the model puts the shared structures, as byte offsets.
 const FIRST: usize = 0x3_0000;
 const FIRST_BUFFER: usize = 0x3_0800;
@@ -41,6 +46,8 @@ const SECOND: usize = 0x3_1000;
 
 const CONTROL_HALTED: u64 = 0x04;
 const CONTROL_RESET: u64 = 0x14;
+const CONTROL_STATUS: u64 = 0x3C;
+const STATUS_STANDBY: u32 = 1 << 3;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct State {
@@ -78,6 +85,7 @@ impl State {
         self.put_u32(SECOND_POINTER, word(SECOND));
         self.put_u32(READY, 1);
         self.control[(CONTROL_HALTED / 4) as usize] &= !1;
+        self.control[(CONTROL_STATUS / 4) as usize] &= !STATUS_STANDBY;
     }
 }
 
@@ -198,6 +206,9 @@ impl Device for Apu {
                 if offset as usize == START && value != 0 {
                     state.put_u32(STARTED, 1);
                 }
+                if offset as usize == STOP && value != 0 {
+                    state.control[(CONTROL_STATUS / 4) as usize] |= STATUS_STANDBY;
+                }
             }
             ApuWindow::Code => write_bytes(&mut state.code, offset, size, value),
             ApuWindow::Control => {
@@ -243,5 +254,8 @@ mod tests {
         assert_eq!(data.read(second + 0x67A4, AccessSize::Word), 0x5678);
         data.write(START as u64, AccessSize::Word, 1);
         assert_eq!(data.read(STARTED as u64, AccessSize::Word), 1);
+        assert_eq!(control.read(CONTROL_STATUS, AccessSize::Word) & 8, 0);
+        data.write(STOP as u64, AccessSize::Word, 1);
+        assert_eq!(control.read(CONTROL_STATUS, AccessSize::Word) & 8, 8);
     }
 }

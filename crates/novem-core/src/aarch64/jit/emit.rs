@@ -449,7 +449,8 @@ impl Emitter<'_, '_> {
 
     /// Branches to `direct` with the host address of an access of `bytes`
     /// at `addr` if the page table has it for this `kind`, and to `helper`
-    /// otherwise. Misaligned accesses always go to `helper`.
+    /// otherwise. Accesses that cross into the next page always go to
+    /// `helper`.
     fn probe(
         &mut self,
         addr: Value,
@@ -465,7 +466,10 @@ impl Emitter<'_, '_> {
             .band_imm_s(page, (fast::TABLE_PAGES - 1) as i64);
         let offset = self.b.ins().ishl_imm_s(slot, fast::ENTRY_SHIFT);
         let entry = self.b.ins().iadd(self.table, offset);
-        let masked = self.b.ins().band_imm_s(addr, !0xFFF | (bytes - 1));
+        // The tag of the page the last byte is on. The next page can't
+        // share this entry, so a crossing access never matches.
+        let last = self.b.ins().iadd_imm_s(addr, bytes - 1);
+        let masked = self.b.ins().band_imm_s(last, !0xFFF);
         let probe = self.b.ins().bor(masked, self.el_tag);
         let tag = self.b.ins().load(
             types::I64,

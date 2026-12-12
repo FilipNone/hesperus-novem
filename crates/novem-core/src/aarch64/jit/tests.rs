@@ -364,6 +364,44 @@ fn translated_sequences_match_the_interpreter() {
 }
 
 #[test]
+fn a_code_write_drops_only_its_page() {
+    let (mut cpu, mut bus) = machine();
+    cpu.jit = Jit::new(0x8000_0000).map(Box::new);
+    cpu.jit_wanted = true;
+    cpu.el = 1;
+    cpu.daif = 0xF;
+    let first = RAM + 0x1000;
+    let second = RAM + 0x2000;
+    // add x1, x1, #1; ret, on two pages.
+    for at in [first, second] {
+        bus.write_u32(at, 0x9100_0421).unwrap();
+        bus.write_u32(at + 4, 0xD65F_03C0).unwrap();
+    }
+    for at in [first, second] {
+        cpu.pc = at;
+        translated_run(&mut cpu, &mut bus, 8).unwrap();
+    }
+    assert_eq!(cpu.x[1], 2);
+    let flushes = cpu.jit.as_deref().unwrap().stats.flushes;
+    // add x1, x1, #2 over the first page's code.
+    bus.write_u32(first, 0x9100_0821).unwrap();
+    let jit = cpu.jit.as_deref_mut().unwrap();
+    jit.sync(&bus, cpu.tlb.generation);
+    assert_eq!(jit.stats.flushes, flushes);
+    assert_eq!(jit.stats.pages_dropped, 1);
+    let kept = |cpu: &Aarch64, pc| {
+        let jit = cpu.jit.as_deref().unwrap();
+        let slot = jit.slots[Jit::slot_index(pc)];
+        slot.pc == pc && slot.code.is_some()
+    };
+    assert!(!kept(&cpu, first));
+    assert!(kept(&cpu, second));
+    cpu.pc = first;
+    translated_run(&mut cpu, &mut bus, 8).unwrap();
+    assert_eq!(cpu.x[1], 4, "the new code runs");
+}
+
+#[test]
 #[ignore]
 fn bench_loops() {
     use crate::cpu::Cpu;

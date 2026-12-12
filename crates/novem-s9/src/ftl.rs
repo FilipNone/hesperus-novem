@@ -214,6 +214,21 @@ impl NandArray {
         }
     }
 
+    /// Page data from physical byte `offset` on, spare areas left out. The
+    /// boot ROM reads loader1 this way, from the blocks outside the FTL.
+    pub fn read_bytes(&self, offset: usize, len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut at = offset;
+        while out.len() < len {
+            let row = (at / PAGE_SIZE) as u32;
+            let inner = at % PAGE_SIZE;
+            let take = (PAGE_SIZE - inner).min(len - out.len());
+            out.extend_from_slice(&self.read(row).data[inner..inner + take]);
+            at += take;
+        }
+        out
+    }
+
     /// Programs a page. Programming only clears bits.
     pub fn program(&mut self, row: u32, data: &[u8], meta: &[u8; META_SIZE]) {
         let mut page = self.read(row);
@@ -306,6 +321,15 @@ mod tests {
         assert_eq!(start, PROGRAM_PARTITION_SECTOR);
         // Partition sector 0x16600 is flash address 0x2D40000, compress_pr.
         assert_eq!((start + 0x16600) as usize * SECTOR_SIZE, 0x2D4_0000);
+    }
+
+    #[test]
+    fn raw_bytes_span_pages() {
+        let mut nand = NandArray::from_image(image());
+        nand.program(1, &[0x22; PAGE_SIZE], &[0; META_SIZE]);
+        let bytes = nand.read_bytes(PAGE_SIZE - 2, 4);
+        assert_eq!(bytes, [0xFF, 0xFF, 0x22, 0x22]);
+        assert_eq!(nand.read_bytes(0, 16), [0x11; 16]);
     }
 
     #[test]

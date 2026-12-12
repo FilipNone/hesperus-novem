@@ -276,6 +276,8 @@ pub struct Aarch64 {
     /// The block translator, made on first use. `NOVEM_NO_JIT` turns it
     /// off, and so does any diagnostic hook that needs every instruction.
     jit: Option<Box<jit::Jit>>,
+    /// Where a reset starts the core, from [`Aarch64::set_reset_vector`].
+    reset_vector: u64,
     jit_wanted: bool,
 }
 
@@ -440,6 +442,7 @@ impl Aarch64 {
             effects: 0,
             spin: spin::SpinDetector::default(),
             jit: None,
+            reset_vector: 0,
             jit_wanted: std::env::var_os("NOVEM_NO_JIT").is_none(),
             pokes: std::env::var("NOVEM_POKE")
                 .ok()
@@ -486,8 +489,22 @@ impl Aarch64 {
         self.timer_check_at = 0;
     }
 
+    /// Every register back to its value out of a cold reset, translated
+    /// code and cached pages dropped. The instruction counts carry on, so
+    /// a machine's totals keep growing across power cycles.
+    fn cold_reset(&mut self) {
+        let mut fresh = Self::new(self.config.clone());
+        fresh.instructions = self.instructions;
+        fresh.undefined_count = self.undefined_count;
+        fresh.interrupts_taken = self.interrupts_taken;
+        fresh.effects = self.effects;
+        fresh.reset_vector = self.reset_vector;
+        *self = fresh;
+    }
+
     /// Sets the address the core starts executing from after reset.
     pub fn set_reset_vector(&mut self, addr: u64) {
+        self.reset_vector = addr;
         self.pc = addr;
     }
 
@@ -1324,9 +1341,8 @@ impl Cpu for Aarch64 {
     }
 
     fn reset(&mut self, _bus: &mut Bus) {
-        let vector = self.pc;
-        self.reset_state();
-        self.pc = vector;
+        self.cold_reset();
+        self.pc = self.reset_vector;
     }
 
     fn step(&mut self, bus: &mut Bus, now: Cycles) -> Result<Cycles, CpuFault> {
@@ -1594,7 +1610,7 @@ impl Cpu for Aarch64 {
     }
 
     fn start_at(&mut self, _bus: &mut Bus, entry: u64, el: u8) {
-        self.reset_state();
+        self.cold_reset();
         self.set_exception_level(el);
         self.pc = entry;
     }

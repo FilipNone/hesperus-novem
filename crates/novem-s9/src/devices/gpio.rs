@@ -21,10 +21,14 @@ use std::sync::{Arc, Mutex};
 use novem_core::bus::AccessSize;
 use novem_core::device::Device;
 
-/// Levels driven onto pins from outside the SoC, by global pin number.
+/// Levels driven onto pins from outside the SoC, by global pin number, and
+/// the levels the firmware drives, for the board around the SoC to see.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PinInputs {
     levels: BTreeMap<u32, bool>,
+    driven: BTreeMap<u32, bool>,
+    /// Pins the firmware has driven high since the outputs were released.
+    raised: std::collections::BTreeSet<u32>,
 }
 
 impl PinInputs {
@@ -34,6 +38,23 @@ impl PinInputs {
 
     pub fn get(&self, pin: u32) -> Option<bool> {
         self.levels.get(&pin).copied()
+    }
+
+    /// The level the firmware last wrote to `pin`, if it ever did.
+    pub fn driven(&self, pin: u32) -> Option<bool> {
+        self.driven.get(&pin).copied()
+    }
+
+    /// Whether the firmware has driven `pin` high since power-up, even if
+    /// it has dropped it again since.
+    pub fn was_raised(&self, pin: u32) -> bool {
+        self.raised.contains(&pin)
+    }
+
+    /// Forgets what the firmware drove, as a power cut does.
+    pub fn release_outputs(&mut self) {
+        self.driven.clear();
+        self.raised.clear();
     }
 }
 
@@ -100,11 +121,19 @@ impl Device for GpioBlock {
 
     fn write(&mut self, offset: u64, size: AccessSize, value: u64) {
         let value = value & size.mask();
-        if self.port(offset).is_some() {
+        if let Some(first) = self.port(offset) {
             let mask = (value >> 16) as u16;
             let bits = value as u16;
             let latch = self.latch.entry(offset).or_default();
             *latch = (*latch & !mask) | (bits & mask);
+            let mut inputs = self.inputs.lock().expect("pin inputs");
+            for bit in (0..16).filter(|bit| mask & (1 << bit) != 0) {
+                let high = bits & (1 << bit) != 0;
+                inputs.driven.insert(first + bit, high);
+                if high {
+                    inputs.raised.insert(first + bit);
+                }
+            }
         } else {
             self.regs.insert(offset, value);
         }
@@ -137,6 +166,10 @@ mod tests {
         assert_eq!(gpio.read(0x10, AccessSize::Word), 1 << 3);
         gpio.write(0x10, AccessSize::Word, 0x10000 << 3);
         assert_eq!(gpio.read(0x10, AccessSize::Word), 0);
+        let inputs = inputs.lock().unwrap();
+        assert_eq!(inputs.driven(48 + 3), Some(false));
+        assert_eq!(inputs.driven(48 + 5), Some(false));
+        assert_eq!(inputs.driven(48 + 4), None);
     }
 
     #[test]

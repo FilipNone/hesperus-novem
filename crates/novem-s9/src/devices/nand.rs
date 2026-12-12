@@ -14,8 +14,8 @@
 //! The geometry registers at 0x424 and 0x428 hold what the controller's
 //! own device discovery finds.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use novem_core::bus::AccessSize;
 use novem_core::device::{Device, DmaMemory};
@@ -32,6 +32,9 @@ const DMA_DRAM_FLAG: u64 = 0x8000_0000;
 
 /// The DRAM window register, shared with the controller.
 pub type DmaWindow = Arc<AtomicU64>;
+
+/// The flash chip, shared with whatever else reads it, such as the boot ROM.
+pub type SharedNand = Arc<Mutex<NandArray>>;
 
 const CMD_REG0: u64 = 0x000;
 const CMD_REG1: u64 = 0x004;
@@ -85,7 +88,7 @@ struct Command {
 
 pub struct NandController {
     name: String,
-    array: NandArray,
+    array: SharedNand,
     regs: std::collections::HashMap<u64, u32>,
     pending: Option<Command>,
     /// Status per thread, as CMD_STATUS shows it.
@@ -108,7 +111,7 @@ impl std::fmt::Debug for NandController {
 impl NandController {
     pub fn new(
         name: impl Into<String>,
-        array: NandArray,
+        array: SharedNand,
         window: DmaWindow,
         lines: SharedIrqLines,
         irq: u32,
@@ -209,7 +212,7 @@ impl NandController {
     /// The page as the transfer sees it: data, then metadata with ECC on or
     /// the raw spare area with it off.
     fn page_image(&self, row: u32, ecc: bool) -> Vec<u8> {
-        let page = self.array.read(row);
+        let page = self.array.lock().expect("nand").read(row);
         let spare = page.raw_spare();
         let mut out = page.data;
         if ecc {
@@ -279,13 +282,19 @@ impl NandController {
                                 &image[..32]
                             ));
                         }
-                        self.array.program(page, &image[..PAGE_SIZE], &meta);
+                        self.array
+                            .lock()
+                            .expect("nand")
+                            .program(page, &image[..PAGE_SIZE], &meta);
                     }
                 }
                 true
             }
             CMD_ERASE => {
-                self.array.erase(row / PAGES_PER_BLOCK);
+                self.array
+                    .lock()
+                    .expect("nand")
+                    .erase(row / PAGES_PER_BLOCK);
                 true
             }
             // Reset, set-feature and the other plain commands need no data.
@@ -368,7 +377,7 @@ impl Device for NandDmaWindow {
 impl Device for NandController {
     fn save_state(&self) -> novem_core::StateResult<Vec<u8>> {
         novem_core::state::encode(&(
-            novem_core::state::Blob(self.array.save_overlay()),
+            novem_core::state::Blob(self.array.lock().expect("nand").save_overlay()),
             &self.regs,
             &self.pending,
             &self.status,
@@ -378,7 +387,7 @@ impl Device for NandController {
     fn load_state(&mut self, state: &[u8]) -> novem_core::StateResult<()> {
         let overlay: novem_core::state::Blob;
         (overlay, self.regs, self.pending, self.status) = novem_core::state::decode(state)?;
-        self.array.load_overlay(&overlay.0)
+        self.array.lock().expect("nand").load_overlay(&overlay.0)
     }
 
     fn name(&self) -> &str {
@@ -513,7 +522,7 @@ mod tests {
         let lines = IrqLines::new();
         let nand = NandController::new(
             "nand",
-            NandArray::from_image(image),
+            Arc::new(Mutex::new(NandArray::from_image(image))),
             DmaWindow::default(),
             lines.clone(),
             231,
@@ -600,12 +609,12 @@ mod tests {
         word(&mut nand, CMD_REG2, 0);
         word(&mut nand, CMD_REG0, 0x4020_2100);
         nand.run_dma(&mut ram);
-        let page = nand.array.read(row);
+        let page = nand.array.lock().unwrap().read(row);
         assert_eq!(page.data[0], 0x5A);
         assert_eq!(page.meta, [0x5A; META_SIZE]);
         word(&mut nand, CMD_REG1, row);
         word(&mut nand, CMD_REG0, 0x4000_1000);
         nand.run_dma(&mut ram);
-        assert!(!nand.array.read(row).programmed);
+        assert!(!nand.array.lock().unwrap().read(row).programmed);
     }
 }

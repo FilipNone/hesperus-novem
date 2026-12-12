@@ -16,8 +16,9 @@ const PAGES: usize = 1024;
 /// The table layout translated code reads directly. Entry `n` covers pages
 /// with `(vaddr >> 12) % PAGES == n` and is `1 << ENTRY_SHIFT` bytes long:
 /// three tags (read, write, execute), then the addend. A tag is the page's
-/// virtual address with the exception level in bits 4 and 5, so an access
-/// whose low bits are masked in and misaligned never matches. The host
+/// virtual address with the exception level in bits 4 and 5. Translated
+/// code probes with the page of an access's last byte, so one that crosses
+/// a page never matches. The host
 /// address is the virtual address plus the addend; all three kinds of
 /// access to a page share it, so an entry only ever holds one page.
 pub(crate) const TABLE_PAGES: u64 = PAGES as u64;

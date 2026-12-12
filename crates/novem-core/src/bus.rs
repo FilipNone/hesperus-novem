@@ -181,6 +181,11 @@ pub struct Bus {
     /// Writing one drops it from the set and bumps `code_epoch`.
     code_pages: std::collections::HashSet<u64, std::hash::BuildHasherDefault<AddrHasher>>,
     code_epoch: u64,
+    /// The pages that lost their code, oldest first: entry n moved
+    /// `code_epoch` from `code_log_start + n` on. Older entries are dropped,
+    /// and a change that isn't one page clears the log.
+    code_log: std::collections::VecDeque<u64>,
+    code_log_start: u64,
     /// How often each page lost its code to a write.
     code_writes: AddrMap<u32>,
     /// Indices of the devices that tick or move data themselves.
@@ -188,6 +193,9 @@ pub struct Bus {
     /// Set by an access to the interrupt controller's registers.
     irq_touched: bool,
 }
+
+/// Code page writes the bus remembers for translators that fall behind.
+const CODE_LOG_LEN: usize = 4096;
 
 fn next_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -253,6 +261,8 @@ impl Bus {
             map_generation: next_generation(),
             code_pages: Default::default(),
             code_epoch: 0,
+            code_log: std::collections::VecDeque::new(),
+            code_log_start: 0,
             code_writes: AddrMap::default(),
             active: Vec::new(),
             irq_touched: false,
@@ -301,6 +311,22 @@ impl Bus {
         }
     }
 
+    /// The pages (address >> 12) that lost their code since `epoch`, or
+    /// `None` if the bus no longer knows and all code has to go.
+    pub fn code_written_since(&self, epoch: u64) -> Option<impl Iterator<Item = u64> + '_> {
+        let skip = epoch.checked_sub(self.code_log_start)?;
+        Some(self.code_log.iter().skip(skip as usize).copied())
+    }
+
+    /// Every page loses its code at once.
+    fn forget_code(&mut self) {
+        self.code_pages.clear();
+        self.code_epoch += 1;
+        self.code_log.clear();
+        self.code_log_start = self.code_epoch;
+        self.code_writes.clear();
+    }
+
     /// How often the page at `paddr` held code that was then written.
     pub fn code_writes(&self, paddr: u64) -> u32 {
         self.code_writes.get(&(paddr >> 12)).copied().unwrap_or(0)
@@ -322,6 +348,11 @@ impl Bus {
         for page in first..=last {
             if self.code_pages.remove(&page) {
                 self.code_epoch += 1;
+                self.code_log.push_back(page);
+                if self.code_log.len() > CODE_LOG_LEN {
+                    self.code_log.pop_front();
+                    self.code_log_start += 1;
+                }
                 *self.code_writes.entry(page).or_default() += 1;
             }
         }
@@ -578,9 +609,7 @@ impl Bus {
         }
         self.latched = state.latched.iter().copied().collect();
         self.now = state.now;
-        self.code_pages.clear();
-        self.code_epoch += 1;
-        self.code_writes.clear();
+        self.forget_code();
         self.irq_touched = true;
         self.find_active();
         self.generation = next_generation();
@@ -953,6 +982,27 @@ impl Bus {
             }
         }
     }
+
+    /// Puts the bus back the way power-on finds it: every device reset,
+    /// every RAM cleared except the ones named in `keep`, and nothing left
+    /// latched at unmapped addresses. ROM keeps its contents. Host page
+    /// pointers and translated code go stale.
+    pub fn power_on_reset(&mut self, keep: &[&str]) {
+        for mapping in &mut self.mappings {
+            match &mut mapping.target {
+                Target::Device(device) => device.reset(),
+                Target::Memory(memory) => {
+                    if memory.is_writable() && !keep.contains(&mapping.name.as_str()) {
+                        memory.clear();
+                    }
+                }
+            }
+        }
+        self.latched.clear();
+        self.forget_code();
+        self.irq_touched = true;
+        self.generation = next_generation();
+    }
 }
 
 #[cfg(test)]
@@ -1110,5 +1160,25 @@ mod tests {
         let bus = bus();
         let names: Vec<_> = bus.regions().into_iter().map(|r| r.name).collect();
         assert_eq!(names, ["rom", "ram", "stub"]);
+    }
+
+    #[test]
+    fn code_writes_are_logged_by_page() {
+        let mut bus = bus();
+        let start = bus.code_epoch();
+        bus.mark_code(0x1000_0000);
+        bus.write_u32(0x1000_0004, 1).unwrap();
+        bus.write_u32(0x1000_0008, 1).unwrap();
+        assert_eq!(bus.code_epoch(), start + 1, "one write drops the page");
+        let pages: Vec<u64> = bus.code_written_since(start).unwrap().collect();
+        assert_eq!(pages, [0x1_0000]);
+        assert_eq!(bus.code_written_since(start + 1).unwrap().count(), 0);
+        assert_eq!(bus.code_writes(0x1000_0000), 1);
+
+        bus.mark_code(0x1000_0000);
+        bus.power_on_reset(&[]);
+        assert!(bus.code_written_since(start + 1).is_none());
+        assert_eq!(bus.code_written_since(bus.code_epoch()).unwrap().count(), 0);
+        assert_eq!(bus.read_u32(0x1000_0004).unwrap(), 0, "RAM cleared");
     }
 }

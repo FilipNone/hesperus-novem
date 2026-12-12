@@ -13,11 +13,11 @@
 //! paths give the same machine state instruction for instruction.
 //!
 //! Blocks are keyed by virtual PC and the host address of the code. Pages
-//! that blocks came from are marked on the bus; a write to one drops every
-//! block, and the page is translated again when it runs.
+//! that blocks came from are marked on the bus; a write to one drops the
+//! blocks from that page, and it is translated again when it runs.
 //!
-//! Translation runs on a thread of its own, so the cores carry on in the
-//! interpreter while a block is being made.
+//! Translation runs on a few threads of its own, so the cores carry on in
+//! the interpreter while a block is being made.
 //!
 //! A block goes straight on to the block at the PC it leaves for, until the
 //! instruction budget runs out, an interrupt poll is due, there is no block
@@ -41,8 +41,9 @@ use super::{Aarch64, Trap};
 use decode::{Op, decode};
 use emit::{Emitter, Flow, Layout};
 
-/// Runs of a block before it is translated.
-const HOT: u16 = 16;
+/// Runs of a block before it is translated. Lower means more cold code
+/// queued for the compile threads ahead of the code that matters.
+const HOT: u16 = 64;
 /// Longest block, in instructions.
 const MAX_BLOCK: usize = 64;
 const SLOTS: usize = 1 << 16;
@@ -124,8 +125,10 @@ pub(crate) struct Jit {
     helpers: Helpers,
     mpidr: u64,
     compiler: Compiler,
-    /// Recently run blocks by PC; cleared with every change to translation.
+    /// Recently run blocks by PC; cleared with every change to translation
+    /// by moving `jump_epoch`, which entries carry.
     jumps: Box<[Jump]>,
+    jump_epoch: u64,
     /// Jobs sent and not yet installed.
     in_flight: usize,
     /// Bumped by a module reset; older jobs are dropped.
@@ -135,6 +138,8 @@ pub(crate) struct Jit {
     /// have to be translated again.
     spill: std::collections::HashMap<(u64, usize), Slot>,
     spill_bits: Box<[u64]>,
+    /// Translated blocks by the physical page their code came from.
+    pages: std::collections::HashMap<u64, Vec<(u64, usize)>>,
     map_generation: u64,
     code_epoch: u64,
     blocks: usize,
@@ -161,6 +166,10 @@ pub(crate) struct JitStats {
     instructions: u64,
     runs: u64,
     flushes: u64,
+    /// Pages whose blocks a code write dropped.
+    pages_dropped: u64,
+    /// Jobs the compile threads skipped because a flush made them stale.
+    skipped: u64,
 }
 
 /// How a block ended.
@@ -176,18 +185,20 @@ pub(crate) enum Exit {
 }
 
 /// A jump cache entry: the block at `tag`, which is the PC with the
-/// exception level in its low bits.
+/// exception level in its low bits, valid while `epoch` is current.
 #[derive(Clone, Copy)]
 struct Jump {
     tag: u64,
     code: Option<BlockFn>,
     len: u64,
+    epoch: u64,
 }
 
 const NO_JUMP: Jump = Jump {
     tag: u64::MAX,
     code: None,
     len: 0,
+    epoch: u64::MAX,
 };
 const JUMPS: usize = 1 << 15;
 
@@ -633,7 +644,7 @@ fn background_compile() -> bool {
     !cfg!(test) && *BACKGROUND.get_or_init(|| std::env::var_os("NOVEM_JIT_SYNC").is_none())
 }
 
-/// Work for the compile thread.
+/// Work for the compile threads.
 struct Job {
     ops: Vec<(Op, u64, Flow)>,
     next_pc: u64,
@@ -641,12 +652,19 @@ struct Job {
     host: usize,
     /// The module generation the job was made for; a reset drops it.
     generation: u64,
+    /// The flush the job was made after; a later flush makes it stale.
+    flush: u64,
+    /// The code's physical page, and how often it had been rewritten.
+    page: u64,
+    writes: u32,
 }
 
 /// A compiled block, ready to go into code memory.
 struct Done {
     job: Job,
     code: Option<Compiled>,
+    /// Not compiled, because a flush made the job stale first.
+    skipped: bool,
 }
 
 struct Compiled {
@@ -657,47 +675,104 @@ struct Compiled {
     names: Vec<u32>,
 }
 
-/// Compiles blocks on a thread of its own, so the cores keep running on
-/// the interpreter while it works.
+/// Compile threads per core: a share of the host's threads, leaving one
+/// for the cores and one for the window. `NOVEM_JIT_THREADS` overrides it.
+fn compile_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("NOVEM_JIT_THREADS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| {
+                let host = std::thread::available_parallelism().map_or(1, |n| n.get());
+                (host.saturating_sub(2) / 4).clamp(1, 4)
+            })
+            .max(1)
+    })
+}
+
+/// What a core's compile threads share with it.
+#[derive(Default)]
+struct Shared {
+    /// The core's latest flush; jobs from before it are skipped.
+    flush: std::sync::atomic::AtomicU64,
+    /// Set when the compiler goes away; queued jobs are dropped.
+    closing: std::sync::atomic::AtomicBool,
+}
+
+/// Compiles blocks on threads of its own, so the core keeps running on
+/// the interpreter while they work.
 struct Compiler {
     jobs: Option<std::sync::mpsc::Sender<Job>>,
     done: std::sync::mpsc::Receiver<Done>,
     /// Received and not installed yet.
     ready: Vec<Done>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    shared: std::sync::Arc<Shared>,
+    threads: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Compiler {
     fn new(isa: std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, imports: Imports) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
         let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
         let (outbox, done) = std::sync::mpsc::channel::<Done>();
-        let thread = std::thread::Builder::new()
-            .name("novem-jit".into())
-            .spawn(move || {
-                let mut context = cranelift_codegen::Context::new();
-                let mut builder_context = FunctionBuilderContext::new();
-                while let Ok(job) = inbox.recv() {
-                    let code =
-                        compile_job(&*isa, &imports, &mut context, &mut builder_context, &job);
-                    if outbox.send(Done { job, code }).is_err() {
-                        break;
-                    }
-                }
+        let inbox = std::sync::Arc::new(std::sync::Mutex::new(inbox));
+        let shared = std::sync::Arc::new(Shared::default());
+        let threads = (0..compile_threads())
+            .filter_map(|_| {
+                let (inbox, outbox) = (inbox.clone(), outbox.clone());
+                let (isa, imports, shared) = (isa.clone(), imports.clone(), shared.clone());
+                std::thread::Builder::new()
+                    .name("novem-jit".into())
+                    .spawn(move || {
+                        let mut context = cranelift_codegen::Context::new();
+                        let mut builder_context = FunctionBuilderContext::new();
+                        loop {
+                            let job = match inbox.lock() {
+                                Ok(inbox) => inbox.recv(),
+                                Err(_) => break,
+                            };
+                            let Ok(job) = job else { break };
+                            if shared.closing.load(Relaxed) {
+                                break;
+                            }
+                            let skipped = job.flush != shared.flush.load(Relaxed);
+                            let code = if skipped {
+                                None
+                            } else {
+                                compile_job(
+                                    &*isa,
+                                    &imports,
+                                    &mut context,
+                                    &mut builder_context,
+                                    &job,
+                                )
+                            };
+                            if outbox.send(Done { job, code, skipped }).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .ok()
             })
-            .ok();
+            .collect();
         Self {
             jobs: Some(jobs),
             done,
             ready: Vec::new(),
-            thread,
+            shared,
+            threads,
         }
     }
 }
 
 impl Drop for Compiler {
     fn drop(&mut self) {
+        self.shared
+            .closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.jobs = None;
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
     }
@@ -752,12 +827,14 @@ impl Jit {
             helpers,
             compiler,
             jumps: vec![NO_JUMP; JUMPS].into_boxed_slice(),
+            jump_epoch: 0,
             in_flight: 0,
             module_generation: 0,
             mpidr,
             slots: vec![EMPTY; SLOTS].into_boxed_slice(),
             spill: std::collections::HashMap::new(),
             spill_bits: vec![0; SPILL_BITS / 64].into_boxed_slice(),
+            pages: std::collections::HashMap::new(),
             map_generation: 0,
             code_epoch: 0,
             blocks: 0,
@@ -796,25 +873,59 @@ impl Jit {
         self.spill.remove(&(pc, host))
     }
 
-    /// Drops every block when memory was remapped or code was written, and
-    /// every link when translation changed.
+    /// Drops the blocks from pages that were written, every block when
+    /// memory was remapped or the bus lost track, and every link when
+    /// translation changed.
     fn sync(&mut self, bus: &Bus, tlb_generation: u64) {
         if self.tlb_generation != tlb_generation {
             self.tlb_generation = tlb_generation;
-            self.jumps.fill(NO_JUMP);
+            self.jump_epoch += 1;
         }
         if self.map_generation == bus.map_generation() && self.code_epoch == bus.code_epoch() {
             return;
         }
-        self.jumps.fill(NO_JUMP);
+        if self.map_generation == bus.map_generation()
+            && self.blocks <= MAX_BLOCKS
+            && let Some(pages) = bus.code_written_since(self.code_epoch)
+        {
+            for page in pages {
+                self.drop_page(page);
+            }
+            self.jump_epoch += 1;
+            self.code_epoch = bus.code_epoch();
+            return;
+        }
+        self.jump_epoch += 1;
         self.map_generation = bus.map_generation();
         self.code_epoch = bus.code_epoch();
         self.slots.fill(EMPTY);
         self.spill.clear();
         self.spill_bits.fill(0);
+        self.pages.clear();
         self.stats.flushes += 1;
+        self.compiler
+            .shared
+            .flush
+            .store(self.stats.flushes, std::sync::atomic::Ordering::Relaxed);
         if self.blocks > MAX_BLOCKS {
             self.reset_module();
+        }
+    }
+
+    /// Forgets the blocks translated from physical page `page`.
+    fn drop_page(&mut self, page: u64) {
+        let Some(blocks) = self.pages.remove(&page) else {
+            return;
+        };
+        self.stats.pages_dropped += 1;
+        for (pc, host) in blocks {
+            let index = Self::slot_index(pc);
+            let slot = &mut self.slots[index];
+            if slot.pc == pc && slot.host == host {
+                *slot = EMPTY;
+            } else {
+                self.spill.remove(&(pc, host));
+            }
         }
     }
 
@@ -826,6 +937,10 @@ impl Jit {
         }
         if let Ok((module, helpers, isa)) = new_module() {
             self.compiler = Compiler::new(isa, imports(&module, &helpers, self.mpidr));
+            self.compiler
+                .shared
+                .flush
+                .store(self.stats.flushes, std::sync::atomic::Ordering::Relaxed);
             self.in_flight = 0;
             self.helpers = helpers;
             self.module = Some(module);
@@ -834,9 +949,9 @@ impl Jit {
         self.blocks = 0;
     }
 
-    /// Puts a finished block into code memory. `None` if it didn't
-    /// compile or the module can't take it.
-    fn install(&mut self, compiled: &Compiled, pc: u64, ops: usize) -> Option<BlockFn> {
+    /// Puts a finished block into code memory. It can run once the module
+    /// is finalized. `None` if the module can't take it.
+    fn define(&mut self, compiled: &Compiled) -> Option<FuncId> {
         let module = self.module.as_mut()?;
         let signature = block_signature(module);
         let id = module.declare_anonymous_function(&signature).ok()?;
@@ -876,7 +991,12 @@ impl Jit {
         module
             .define_function_bytes(id, compiled.align, &compiled.bytes, &relocs)
             .ok()?;
-        module.finalize_definitions().ok()?;
+        Some(id)
+    }
+
+    /// The entry of a block defined before the last finalize.
+    fn finalized(&mut self, id: FuncId, pc: u64, ops: usize, bytes: usize) -> Option<BlockFn> {
+        let module = self.module.as_mut()?;
         let code = module.get_finalized_function(id);
         if std::env::var_os("NOVEM_JIT_PERFMAP").is_some() {
             use std::io::Write;
@@ -885,12 +1005,7 @@ impl Jit {
                 .append(true)
                 .open(format!("/tmp/perf-{}.map", std::process::id()))
             {
-                let _ = writeln!(
-                    f,
-                    "{:x} {:x} g{pc:x}_n{ops}",
-                    code as usize,
-                    compiled.bytes.len()
-                );
+                let _ = writeln!(f, "{:x} {bytes:x} g{pc:x}_n{ops}", code as usize);
             }
         }
         self.blocks += 1;
@@ -926,31 +1041,53 @@ impl Jit {
             self.in_flight -= 1;
             self.compiler.ready.push(done);
         }
-        for Done { job, code } in std::mem::take(&mut self.compiler.ready) {
-            // A write to code or a new memory map since the job was made
-            // means the block may be stale; it is made again if it runs.
+        // Everything ready goes in with one finalize, which changes page
+        // protections, rather than one per block.
+        let mut defined = Vec::new();
+        for Done { job, code, skipped } in std::mem::take(&mut self.compiler.ready) {
+            // A flush, a write to the code's page or a new memory map since
+            // the job was made means the block may be stale; it is made
+            // again if it runs.
+            self.stats.skipped += u64::from(skipped);
             let fresh = job.generation == self.module_generation
-                && self.code_epoch == bus.code_epoch()
+                && job.flush == self.stats.flushes
+                && bus.code_writes(job.page << 12) == job.writes
                 && self.map_generation == bus.map_generation();
-            let index = Self::slot_index(job.pc);
-            let here = self.slots[index].pc == job.pc && self.slots[index].host == job.host;
             if !fresh {
-                if here {
-                    self.slots[index].pending = false;
-                    self.slots[index].hits = 0;
+                if let Some(slot) = self.slot_for(&job) {
+                    slot.pending = false;
+                    slot.hits = 0;
                 }
                 continue;
             }
-            let block = code
-                .as_ref()
-                .and_then(|compiled| self.install(compiled, job.pc, job.ops.len()));
+            match code.as_ref().and_then(|compiled| self.define(compiled)) {
+                Some(id) => defined.push((job, id, code.map_or(0, |c| c.bytes.len()))),
+                None => self.refuse(&job),
+            }
+        }
+        if defined.is_empty() {
+            return;
+        }
+        let finalized = self
+            .module
+            .as_mut()
+            .is_some_and(|module| module.finalize_definitions().is_ok());
+        for (job, id, bytes) in defined {
+            let block = if finalized {
+                self.finalized(id, job.pc, job.ops.len(), bytes)
+            } else {
+                None
+            };
             let Some(block) = block else {
-                if here {
-                    self.slots[index].pending = false;
-                    self.slots[index].refused = true;
-                }
+                self.refuse(&job);
                 continue;
             };
+            let index = Self::slot_index(job.pc);
+            let here = self.slots[index].pc == job.pc && self.slots[index].host == job.host;
+            self.pages
+                .entry(job.page)
+                .or_default()
+                .push((job.pc, job.host));
             let slot = Slot {
                 pc: job.pc,
                 host: job.host,
@@ -967,6 +1104,21 @@ impl Jit {
                 self.spill_bits[word] |= bit;
                 self.spill.insert((job.pc, job.host), slot);
             }
+        }
+    }
+
+    /// The slot waiting for `job`'s block, if it still is.
+    fn slot_for(&mut self, job: &Job) -> Option<&mut Slot> {
+        let slot = &mut self.slots[Self::slot_index(job.pc)];
+        (slot.pc == job.pc && slot.host == job.host).then_some(slot)
+    }
+
+    /// Leaves the code of a block that couldn't be installed to the
+    /// interpreter.
+    fn refuse(&mut self, job: &Job) {
+        if let Some(slot) = self.slot_for(job) {
+            slot.pending = false;
+            slot.refused = true;
         }
     }
 }
@@ -1057,6 +1209,7 @@ impl Aarch64 {
             let jit = self.jit.as_deref()?;
             let jump = jit.jumps[jump_index(pc)];
             if jump.tag == tag
+                && jump.epoch == jit.jump_epoch
                 && let Some(code) = jump.code
                 && jit.tlb_generation == self.tlb.generation
                 && jit.code_epoch == bus.code_epoch()
@@ -1106,6 +1259,7 @@ impl Aarch64 {
                 tag: pc | u64::from(el),
                 code: Some(code),
                 len,
+                epoch: jit.jump_epoch,
             };
             return Some((Ok(code), len));
         }
@@ -1182,23 +1336,22 @@ impl Aarch64 {
                 paddr.map_or(0, |p| bus.code_writes(p))
             ));
         }
-        if ops.is_empty() || paddr.is_none() || too_often {
+        let Some(paddr) = paddr.filter(|_| !ops.is_empty() && !too_often) else {
             jit.slots[index].refused = true;
             return;
-        }
-        if let Some(paddr) = paddr {
-            bus.mark_code(paddr);
-        }
+        };
         // Marking the page only moves the bus generation, not the code
         // epoch: the block was read before any write.
-        jit.code_epoch = bus.code_epoch();
-        jit.map_generation = bus.map_generation();
+        bus.mark_code(paddr);
         let job = Job {
             ops,
             next_pc: at,
             pc,
             host,
             generation: jit.module_generation,
+            flush: jit.stats.flushes,
+            page: paddr >> 12,
+            writes: bus.code_writes(paddr),
         };
         let sent = jit
             .compiler

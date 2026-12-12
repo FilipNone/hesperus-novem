@@ -152,6 +152,15 @@ impl IrqLines {
         self.dirty.store(dirty, Relaxed);
     }
 
+    /// Drops every line and pending edge, and marks them all changed.
+    pub fn clear(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for word in self.levels.iter().chain(&self.edges) {
+            word.store(0, Relaxed);
+        }
+        self.dirty.store((1 << LINE_WORDS) - 1, Relaxed);
+    }
+
     /// Takes and clears the pending edges of the 64 lines in `word`.
     pub fn take_edges_word(&self, word: usize) -> u64 {
         self.edges[word].swap(0, std::sync::atomic::Ordering::Relaxed)
@@ -174,5 +183,12 @@ mod tests {
         assert_eq!(lines.take_dirty(), 1 << 1);
         assert_eq!(lines.take_edges_word(1), 1 << 6);
         assert_eq!(lines.take_edges_word(1), 0);
+        lines.set(100, true);
+        lines.pulse(70);
+        lines.take_dirty();
+        lines.clear();
+        assert!(!lines.level(100));
+        assert_eq!(lines.take_edges_word(1), 0);
+        assert_eq!(lines.take_dirty(), (1 << LINE_WORDS) - 1);
     }
 }

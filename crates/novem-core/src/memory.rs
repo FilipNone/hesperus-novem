@@ -299,6 +299,15 @@ impl Memory {
         image
     }
 
+    /// Sets every byte to zero and gives sparse chunks back. Pointers from
+    /// [`Memory::page_ptr`] dangle afterwards.
+    pub fn clear(&mut self) {
+        match &mut self.backing {
+            Backing::Flat(data) => data.fill(0),
+            Backing::Sparse(chunks) => chunks.iter_mut().for_each(|chunk| *chunk = None),
+        }
+    }
+
     /// Replaces the whole contents with a saved image of the same size.
     pub fn restore(&mut self, image: &MemoryImage) -> StateResult<()> {
         if image.len != self.len as u64 || image.data.0.len() != image.pages.len() * IMAGE_PAGE {
@@ -307,10 +316,7 @@ impl Memory {
                 self.len, image.len
             )));
         }
-        match &mut self.backing {
-            Backing::Flat(data) => data.fill(0),
-            Backing::Sparse(chunks) => chunks.iter_mut().for_each(|chunk| *chunk = None),
-        }
+        self.clear();
         for (page, bytes) in image.pages.iter().zip(image.data.0.chunks(IMAGE_PAGE)) {
             let offset = *page as usize * IMAGE_PAGE;
             let len = bytes.len().min(self.len.saturating_sub(offset));
@@ -417,6 +423,16 @@ mod tests {
             assert_eq!(other.read(0x5000, AccessSize::Byte), Some(7));
             assert_eq!(other.read(0x3000, AccessSize::Byte), Some(0), "cleared");
             assert!(Memory::ram(0x1000).restore(&image).is_err());
+        }
+    }
+
+    #[test]
+    fn clearing_zeroes_both_kinds() {
+        for mut ram in [Memory::sparse_ram(2 * CHUNK_LEN), Memory::ram(0x2000)] {
+            assert!(ram.write(0x1008, AccessSize::Double, u64::MAX));
+            ram.clear();
+            assert_eq!(ram.read(0x1008, AccessSize::Double), Some(0));
+            assert!(ram.image().pages.is_empty());
         }
     }
 

@@ -196,6 +196,26 @@ At EL3 only the vector for synchronous exceptions from a lower AArch64 level doe
 
 The chip reset (`0x0820_24EC`) stores four reason words at `0x0D15_2200`, then sets bit 0 of `0x0D15_4024`. The words survive the reset, and reason bit 8 rules out a retention boot next time.
 
+### Power on and off
+
+The power lever is GPIO 197, low at ON. The sub-microcontroller plays no part in it. The application reads it as logical pin `0x89`, which has the invert flag (`0x11CAA34A0`, `ioif_utility_power_switch.c`), and loader1 reads it at boot and at power-off.
+
+Turning the lever to OFF goes like this, as traced in the emulator with firmware 2.1:
+
+1. The key scan on core 0 (`0x11CACB3B0`) sees the change and sends message `0x11F001` to the EVM task on core 2, which runs the power-off protothread `0x11C963E60`.
+2. The camera winds down. It stops the image stabiliser's DSP: it writes 1 to its data word `0x402C`, then waits with no timeout for bit 3 of control register `0x0DF8_003C`.
+3. `0x11CB57930` rebuilds bytes 2 and 3 of the sub-microcontroller's register file and sends them with bulk write `0x46`. Bulk writes `0x46`, `0x47` and `0x48` fill bytes 0-6, 7-13 and 14-19.
+4. The final stage `0x11C87C8D0` asks Linux to suspend and waits up to about 2.4 s for the resume magic at `0x4_0008_0C08`. Linux answers with PSCI SYSTEM_SUSPEND, which parks core 3 in loader1.
+5. The other RTOS cores get SGI 3 and park themselves with PSCI CPU_OFF. Core 2 polls `0x0C86_A010` until it reads `0xB`, every other core in WFI, for at most 100 ms.
+6. Core 2 calls SYSTEM_OFF, with x1 = 1 when Linux suspended in time and register-file byte 2 bits 3-4 and byte 3 bit 7 are clear.
+7. For a retention power-off loader1 sends `5D 01` and sets the sub-microcontroller's port bits 4 and 3. It then puts DRAM in self-refresh: it writes `0x100` to `0x1380_7800`, then starts operation `0x1F` with `0x1380_7468` and bit 16 of `0x1380_7458`, and waits for each controller's `+0x7458` bit 0 to drop and come back. Last it drops GPIO 196.
+
+At the next boot loader1 takes the retention path when the register file has byte 2 bit 1 set and byte 3 bit 7 clear, and port bits 3 and 4 are both set (`0x0820_0550`). The sub-microcontroller only has to keep what it was told. Linux then resumes where it stopped and U-Boot doesn't run again; the RTOS starts over from its first task but skips unpacking the main image.
+
+A restart is a power-off with reset reason `0x200` stored while the lever is at ON: loader1 then resets the chip instead of dropping GPIO 196. The application has no SYSTEM_RESET call.
+
+The emulator follows this. The lever drives GPIO 197, and the machine cuts the power when the firmware drops GPIO 196, or 10 emulated seconds after the lever went to OFF if it never does. DRAM keeps its contents only if loader1 put it in self-refresh, and every power-on starts the SoC cold, with the boot ROM copying loader1 from flash again. After the camera has settled, turning it off takes about 130 million instructions. Turned off during the first seconds, it first waits for Linux to finish booting so that it can suspend it.
+
 ### Stage 0
 
 Stage 0 is the first 1.75 MiB of boot-table entry 0, linked at VA `0x1_0F92_6000`. It holds the kernel, SMP T-Kernel 1.00.01, with a µITRON 4.0 layer over it, Panasonic's SDK drivers that must exist before the main image does, and newlib 2.5 or 3.0. Stage 0 and the main image are one link unit: each calls the other through veneers.

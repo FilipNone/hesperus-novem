@@ -18,9 +18,9 @@ use crate::devices::{
     Apu, ApuWindow, ClockTime, CoreControl, DisplayController, DmaWindow, Gic, GpioBlock,
     I2cController, NandController, NandDmaWindow, PanelLines, PinInputs, PmcAdc, PowerIc, Pro,
     RegisterFile, ReloadTimers, Requester, ResetController, Rule, SambaZ, SharedBattery,
-    SharedCoreControl, SharedPanelLines, SharedPinInputs, SharedSink, SharedTouchLink,
+    SharedCoreControl, SharedNand, SharedPanelLines, SharedPinInputs, SharedSink, SharedTouchLink,
     SpiController, SpiSlave, SystemController, SystemCounter, TouchPanel, UartSink, UsioUart,
-    requester_value,
+    WfiStatus, requester_value,
 };
 use crate::ftl::NandArray;
 use crate::spec;
@@ -54,6 +54,8 @@ pub const CLOCK_LEN: u64 = 0x2000;
 /// The reset and clock-gate controller, which also releases the cores.
 pub const RESET_CTL_BASE: u64 = 0x0d15_4000;
 pub const RESET_CTL_LEN: u64 = 0x1000;
+/// The cluster's WFI status word (loader1's PSCI code reads it).
+pub const CPU_STATUS: u64 = 0x0c86_a010;
 /// Always-on power and clock control, from loader1's power-up sequence.
 pub const AON_POWER_BASE: u64 = 0x0dff_f000;
 pub const AON_CLOCK_BASE: u64 = 0x0dff_e000;
@@ -273,7 +275,27 @@ pub const CAMERA_PIN_LEVELS: &[(u32, bool)] = &[
     (SHUTTER_FULL_PIN, true),
     (VIDEO_REC_PIN, true),
     (EXPOSURE_COMP_PIN, true),
+    (POWER_LEVER_PIN, true),
 ];
+/// The power lever, low while it is at ON. Loader1 reads it at boot and
+/// at power-off; the application's key scan reads it as logical pin 0x89
+/// with the invert flag (`0x11CAA34A0`, `ioif_utility_power_switch.c`).
+pub const POWER_LEVER_PIN: u32 = 197;
+/// Loader1 drives pin 196 high early in the boot to keep the camera's
+/// power on, and PSCI SYSTEM_OFF drops it to turn the camera off
+/// (`pwr_hold_set` and `pwr_off_final` in loader1).
+pub const POWER_HOLD_PIN: u32 = 196;
+/// The four reset reason words in the clock controller. They survive a
+/// chip reset, which is how loader1 tells one apart from a power-on.
+pub const RESET_REASON: u64 = CLOCK_BASE + 0x200;
+/// Broadcast self-refresh request to the four DRAM controllers. Loader1
+/// writes 0x100 to enter self-refresh before a retention power-off and
+/// 0x200 to leave it at boot.
+const DDRC_REFRESH_REQUEST: u64 = 0x1380_7800;
+const DDRC_ENTER_SELF_REFRESH: u64 = 0x100;
+/// How long the camera gets to turn itself off after the lever goes to OFF
+/// before the machine cuts the power anyway, in emulated seconds.
+pub const SHUTDOWN_GRACE_SECONDS: u64 = 10;
 /// Buttons on SoC pins, each pulled low while pressed. The key scan reads
 /// them through the GPIO API (0x11CB52D20) and its logical pin table
 /// (0x11E1BB9F0): logical 0x7A is the shutter's half-press switch, 0x79
@@ -423,7 +445,7 @@ enum Event {
 }
 
 /// First bytes of a saved state; the last one is the format version.
-const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x04";
+const STATE_MAGIC: [u8; 8] = *b"NOVEMST\x05";
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedCore {
@@ -449,6 +471,15 @@ struct SavedMachine {
     console: Blob,
     bus: BusState,
     card: Option<Blob>,
+    power: SavedPower,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPower {
+    powered: bool,
+    dram_retained: bool,
+    restart: bool,
+    shutdown_deadline: Option<Cycles>,
 }
 
 /// Cycles each core runs before the machine moves to the next one.
@@ -498,6 +529,19 @@ pub struct Machine {
     pin_changes: std::collections::VecDeque<(Cycles, u32, bool)>,
     /// How far the current run goes; idle skips stop there.
     horizon: Cycles,
+    /// The SoC has power. The lever in `input` asks for it; with a camera
+    /// boot the firmware decides when it goes.
+    powered: bool,
+    /// The flash chip of a whole-camera boot, which the boot ROM reads
+    /// loader1 from at each power-on.
+    camera: Option<SharedNand>,
+    /// DRAM was left in self-refresh when the power went, so it kept its
+    /// contents.
+    dram_retained: bool,
+    /// The lever went back to ON while the camera was turning itself off.
+    restart: bool,
+    /// When the machine cuts the power if the firmware hasn't.
+    shutdown_deadline: Option<Cycles>,
 }
 
 impl Default for Machine {
@@ -518,6 +562,13 @@ fn map_boot_blocks(bus: &mut Bus, core_control: &SharedCoreControl) {
         Box::new(ResetController::new(core_control.clone(), 1)),
     )
     .expect("reset-ctl");
+    bus.map_device(
+        "cpu-status",
+        CPU_STATUS,
+        4,
+        Box::new(WfiStatus::new(core_control.clone())),
+    )
+    .expect("cpu-status");
     // Power domain n is up when bits 5:4 of +0x0C echo the domain number
     // written with 0xAA00 to +0x00 (loader1 at 0x08201850).
     let power = RegisterFile::new("aon-power")
@@ -547,22 +598,37 @@ fn map_boot_blocks(bus: &mut Bus, core_control: &SharedCoreControl) {
         )
         .expect("ddr-phy");
     }
-    // Memory controllers: +0x7458 bit 0 is ready, and +0x7940 bit 4 follows
-    // the self-refresh request written to the broadcast +0x7800.
+    // Memory controllers: +0x7940 bit 4 follows the self-refresh request
+    // written to the broadcast +0x7800. +0x7458 bit 0 is a done flag. It
+    // drops while broadcast +0x7458 bit 16 starts the operation that
+    // broadcast +0x7468 asks for with bit 31, and comes back when bit 16
+    // clears. `ddrc_init` starts one with nothing asked for and waits for
+    // done; `ddrc_enter_self_refresh` asks for 0x1F and waits for both edges.
     const BROADCAST_REQUEST: u64 = 0x13807800 - DDRC_BASE;
+    const BROADCAST_START: u64 = 0x13807458 - DDRC_BASE;
+    const BROADCAST_OPERATION: u64 = 0x13807468 - DDRC_BASE;
     let mut ddrc = RegisterFile::new("ddrc");
     for index in 0..4u64 {
         let base = 0x11800000 - DDRC_BASE + index * DDR_PHY_STRIDE;
-        ddrc = ddrc.rule(base + 0x7458, Rule::Fixed(1)).rule(
-            base + 0x7940,
-            Rule::Computed(|regs| {
-                if regs.value(BROADCAST_REQUEST) == 0x100 {
-                    1 << 4
-                } else {
-                    0
-                }
-            }),
-        );
+        ddrc = ddrc
+            .rule(
+                base + 0x7458,
+                Rule::Computed(|regs| {
+                    let busy = regs.value(BROADCAST_START) & 0x1_0000 != 0
+                        && regs.value(BROADCAST_OPERATION) & 0x8000_0000 != 0;
+                    u64::from(!busy)
+                }),
+            )
+            .rule(
+                base + 0x7940,
+                Rule::Computed(|regs| {
+                    if regs.value(BROADCAST_REQUEST) == 0x100 {
+                        1 << 4
+                    } else {
+                        0
+                    }
+                }),
+            );
     }
     bus.map_device("ddrc", DDRC_BASE, DDRC_LEN, Box::new(ddrc))
         .expect("ddrc");
@@ -964,6 +1030,11 @@ impl Machine {
             slot,
             pin_changes: std::collections::VecDeque::new(),
             horizon: Cycles::MAX,
+            powered: false,
+            camera: None,
+            dram_retained: false,
+            restart: false,
+            shutdown_deadline: None,
         }
     }
 
@@ -1070,13 +1141,9 @@ impl Machine {
         self.bus.unmap("nand");
         self.bus.unmap("nand-dma-window");
         let window = DmaWindow::default();
-        let nand = NandController::new(
-            "nand",
-            NandArray::from_image(flash.to_vec()),
-            window.clone(),
-            self.lines.clone(),
-            NAND_IRQ,
-        );
+        let array: SharedNand = Arc::new(Mutex::new(NandArray::from_image(flash.to_vec())));
+        self.camera = Some(array.clone());
+        let nand = NandController::new("nand", array, window.clone(), self.lines.clone(), NAND_IRQ);
         self.bus
             .map_device("nand", NAND_BASE, NAND_LEN, Box::new(nand))
             .map_err(fail)?;
@@ -1137,7 +1204,7 @@ impl Machine {
             }
         }
         if self.core_control.take_chip_reset() {
-            self.halted = Some("the firmware reset the chip".to_owned());
+            self.reset_chip();
         }
     }
 
@@ -1164,10 +1231,14 @@ impl Machine {
     }
 
     fn run_round(&mut self) -> Result<Round, CpuFault> {
+        if !self.powered {
+            return Ok(Round::default());
+        }
         let start = self.scheduler.now();
         let slice = SLICE_CYCLES;
         let mut round = Round::default();
         let mut all_idle = true;
+        let mut wfi = 0;
         for (index, core) in self.cores.iter_mut().enumerate() {
             if !core.running {
                 continue;
@@ -1195,7 +1266,11 @@ impl Machine {
             if steps > 1 || !core.cpu.is_waiting() {
                 all_idle = false;
             }
+            if core.cpu.is_waiting() {
+                wfi |= 1 << index;
+            }
         }
+        self.core_control.set_wfi(wfi);
         if !round.ran {
             return Ok(round);
         }
@@ -1209,6 +1284,7 @@ impl Machine {
         self.bus.run_dma();
         self.bus.tick_devices(self.scheduler.now());
         self.drain_events();
+        self.check_power();
         Ok(round)
     }
 
@@ -1216,7 +1292,7 @@ impl Machine {
     /// that share the machine with a user interface. Stops early on a halt,
     /// so a caller can come back for the next slice.
     pub fn run_slice(&mut self, count: u64) -> Result<(), CpuFault> {
-        if !self.input.power || self.halted.is_some() {
+        if !self.powered || self.halted.is_some() {
             return Ok(());
         }
         let target = self.scheduler.now() + count;
@@ -1395,6 +1471,12 @@ impl Machine {
                 .as_ref()
                 .map(|card| card.save_state().map(Blob))
                 .transpose()?,
+            power: SavedPower {
+                powered: self.powered,
+                dram_retained: self.dram_retained,
+                restart: self.restart,
+                shutdown_deadline: self.shutdown_deadline,
+            },
         };
         let mut out = STATE_MAGIC.to_vec();
         out.extend(novem_core::state::encode(&saved)?);
@@ -1460,6 +1542,10 @@ impl Machine {
         }
         self.core_control.take_releases();
         self.core_control.take_chip_reset();
+        self.powered = saved.power.powered;
+        self.dram_retained = saved.power.dram_retained;
+        self.restart = saved.power.restart;
+        self.shutdown_deadline = saved.power.shutdown_deadline;
         Ok(())
     }
 
@@ -1598,21 +1684,182 @@ impl Machine {
             }
             _ => {}
         }
-        if self.input.power && !was_on {
-            self.halted = None;
-            // The controller stays powered and has the power-on pending
-            // for the application to read, as it does at the first boot.
-            if let Ok(mut panel) = self.panel.lock() {
-                panel.events |= 1;
-            }
+        match (was_on, self.input.power) {
+            (false, true) => self.lever_on(),
+            (true, false) => self.lever_off(),
+            _ => {}
+        }
+    }
+
+    /// True while the SoC has power.
+    pub fn powered(&self) -> bool {
+        self.powered
+    }
+
+    fn lever_on(&mut self) {
+        if self.powered {
+            // The firmware may stop turning itself off. If it goes off all
+            // the same, the lever at ON brings it straight back.
+            self.restart = true;
+            self.shutdown_deadline = None;
+        } else {
+            self.power_on();
+        }
+    }
+
+    /// A whole-camera boot gets to turn itself off. Anything else loses
+    /// power at once.
+    fn lever_off(&mut self) {
+        self.restart = false;
+        if !self.powered {
+            return;
+        }
+        if self.camera.is_none() {
+            self.power_off();
+            return;
+        }
+        let grace = SHUTDOWN_GRACE_SECONDS * self.config.cpu_hz;
+        self.shutdown_deadline = Some(self.scheduler.now() + grace);
+    }
+
+    /// Powers the SoC up. A whole-camera boot starts from a cold chip:
+    /// on-chip RAM cleared, DRAM too unless it sat in self-refresh, and the
+    /// boot ROM copying loader1 from flash into SRAM for core 0.
+    fn power_on(&mut self) {
+        self.powered = true;
+        self.restart = false;
+        self.shutdown_deadline = None;
+        self.halted = None;
+        // The controller has the power-on pending for the application to
+        // read, as it does at the first boot.
+        if let Ok(mut panel) = self.panel.lock() {
+            panel.events |= 1;
+        }
+        if self.camera.is_some() {
+            let keep: &[&str] = if self.dram_retained { &["dram"] } else { &[] };
+            self.reset_soc(keep);
+        } else {
             self.bus.reset_devices();
-            for core in &mut self.cores {
-                match core.entry {
-                    Some((pc, el)) => core.cpu.start_at(&mut self.bus, pc, el),
-                    None => core.cpu.reset(&mut self.bus),
-                }
-                core.running = core.starts_running;
+        }
+        self.dram_retained = false;
+        self.start_cores();
+    }
+
+    /// Cuts the power. DRAM keeps its contents only if loader1 put it in
+    /// self-refresh first.
+    fn power_off(&mut self) {
+        self.powered = false;
+        self.shutdown_deadline = None;
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.release_outputs();
+        }
+        self.dram_retained = self.camera.is_some()
+            && self
+                .bus
+                .read(DDRC_REFRESH_REQUEST, novem_core::AccessSize::Word)
+                .is_ok_and(|request| request == DDRC_ENTER_SELF_REFRESH);
+        for core in &mut self.cores {
+            core.running = false;
+        }
+    }
+
+    /// The firmware reset the chip: everything restarts but DRAM and the
+    /// reset reason words, which loader1 reads back.
+    fn reset_chip(&mut self) {
+        let reasons: Vec<u64> = (0..4)
+            .map(|index| {
+                self.bus
+                    .read(RESET_REASON + 4 * index, novem_core::AccessSize::Word)
+                    .unwrap_or(0)
+            })
+            .collect();
+        self.reset_soc(&["dram"]);
+        for (index, reason) in (0u64..).zip(reasons) {
+            let _ = self.bus.write(
+                RESET_REASON + 4 * index,
+                novem_core::AccessSize::Word,
+                reason,
+            );
+        }
+        self.halted = None;
+        self.start_cores();
+    }
+
+    /// Every block of the SoC back to reset, the memories not in `keep`
+    /// cleared, and loader1 in SRAM again.
+    fn reset_soc(&mut self, keep: &[&str]) {
+        self.lines.clear();
+        self.bus.power_on_reset(keep);
+        if let Ok(mut pins) = self.pins.lock() {
+            pins.release_outputs();
+        }
+        self.core_control.take_releases();
+        self.core_control.take_chip_reset();
+        if let Err(error) = self.boot_rom() {
+            self.halted = Some(error.to_string());
+        }
+    }
+
+    /// What the boot ROM does at reset: copy loader1 from the start of
+    /// flash into SRAM and point the cores at its entry.
+    fn boot_rom(&mut self) -> Result<(), BootError> {
+        let Some(nand) = &self.camera else {
+            return Ok(());
+        };
+        let (header, code) = {
+            let nand = nand
+                .lock()
+                .map_err(|_| BootError::Device("flash lock poisoned".into()))?;
+            let header = boot::Loader1Header::parse(&nand.read_bytes(0, 0x20))?;
+            let code = nand.read_bytes(header.offset, header.size);
+            (header, code)
+        };
+        self.bus
+            .load(header.load, &code)
+            .map_err(|err| BootError::Device(err.to_string()))?;
+        for core in &mut self.cores {
+            core.entry = Some((header.entry, 3));
+        }
+        Ok(())
+    }
+
+    /// Starts the cores that run from reset; the rest wait for release.
+    fn start_cores(&mut self) {
+        if self.halted.is_some() {
+            return;
+        }
+        for core in &mut self.cores {
+            match core.entry {
+                Some((pc, el)) => core.cpu.start_at(&mut self.bus, pc, el),
+                None => core.cpu.reset(&mut self.bus),
             }
+            core.running = core.starts_running;
+        }
+    }
+
+    /// Follows loader1's power-hold pin, and cuts the power when the
+    /// firmware drops it or takes too long after the lever went to OFF.
+    fn check_power(&mut self) {
+        if self.camera.is_none() || !self.powered {
+            return;
+        }
+        let dropped = self.pins.lock().is_ok_and(|pins| {
+            pins.was_raised(POWER_HOLD_PIN) && pins.driven(POWER_HOLD_PIN) == Some(false)
+        });
+        let overdue = self
+            .shutdown_deadline
+            .is_some_and(|at| self.scheduler.now() >= at);
+        if !(dropped || overdue) {
+            return;
+        }
+        if overdue && !dropped {
+            novem_core::diag::trace(format_args!(
+                "[novem] the camera didn't turn itself off within {SHUTDOWN_GRACE_SECONDS} s; cutting the power"
+            ));
+        }
+        self.power_off();
+        if self.restart && self.input.power {
+            self.power_on();
         }
     }
 
@@ -1633,6 +1880,7 @@ impl Machine {
             EXPOSURE_COMP_PIN,
             !self.input.is_pressed(Button::ExposureComp),
         );
+        pins.set(POWER_LEVER_PIN, !self.input.power);
         if pins.get(CARD_DETECT_PIN).is_some() {
             let card_in = self.slot.lock().is_ok_and(|slot| slot.is_some());
             pins.set(CARD_DETECT_PIN, !card_in);
@@ -1722,7 +1970,7 @@ impl Machine {
     pub fn status(&self) -> Status {
         Status {
             instructions: self.instructions(),
-            powered: self.input.power,
+            powered: self.powered,
             run_state: self.run_state(),
             frames: self.frames,
             cycles: self.scheduler.now(),
@@ -1759,7 +2007,7 @@ impl Machine {
     }
 
     fn run_cpu_until(&mut self, target: Cycles) -> Result<(), CpuFault> {
-        if !self.input.power || self.halted.is_some() {
+        if !self.powered || self.halted.is_some() {
             return Ok(());
         }
         self.horizon = target;
@@ -1832,7 +2080,7 @@ impl Machine {
     /// G, B, A, the GPU's A8B8G8R8 window format.
     pub fn scan_out(&mut self) {
         let (w, h) = (self.lcd.width(), self.lcd.height());
-        if !self.input.power {
+        if !self.powered {
             self.lcd.fill([0, 0, 0, 255]);
             return;
         }
@@ -1892,7 +2140,7 @@ impl Machine {
             [0, 0, 191, 255],
         ];
         let (w, h) = (self.lcd.width(), self.lcd.height());
-        if !self.input.power {
+        if !self.powered {
             self.lcd.fill([0, 0, 0, 255]);
             return;
         }
@@ -2135,6 +2383,165 @@ mod tests {
         assert_eq!(block, [0x77; 512]);
         drop(slot);
         assert!(other.load_state(&bytes[1..]).is_err());
+    }
+
+    /// What the synthetic loader1 below does once it holds the power on.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Ending {
+        Sleep,
+        DropPower,
+        DropPowerRetained,
+    }
+
+    const BOOT_COUNT: u64 = SRAM_BASE + 0x30_0000;
+
+    fn mov(rd: u32, value: u64) -> [u32; 4] {
+        let part = |shift: u32| ((value >> (16 * shift)) & 0xFFFF) as u32;
+        [
+            0xD280_0000 | part(0) << 5 | rd,
+            0xF2A0_0000 | part(1) << 5 | rd,
+            0xF2C0_0000 | part(2) << 5 | rd,
+            0xF2E0_0000 | part(3) << 5 | rd,
+        ]
+    }
+
+    /// A flash image whose loader1 drives the power-hold pin high, counts
+    /// its boots in SRAM and then sleeps or drops the pin again.
+    fn power_flash(ending: Ending) -> Vec<u8> {
+        const LOAD: u32 = 0x0820_0000;
+        const CODE: usize = 0x800;
+        let hold_port = PINCTRL_BASE + 0x34;
+        let bit = 1u64 << (POWER_HOLD_PIN - 192);
+        let mut code: Vec<u32> = Vec::new();
+        code.extend(mov(0, hold_port));
+        code.extend(mov(1, bit << 16 | bit));
+        code.push(0xB900_0001); // str w1, [x0]
+        code.extend(mov(2, BOOT_COUNT));
+        code.push(0xB940_0043); // ldr w3, [x2]
+        code.push(0x1100_0463); // add w3, w3, #1
+        code.push(0xB900_0043); // str w3, [x2]
+        match ending {
+            Ending::Sleep => code.extend([0xD503_207F, 0x17FF_FFFF]), // wfi; b .-4
+            Ending::DropPower | Ending::DropPowerRetained => {
+                if ending == Ending::DropPowerRetained {
+                    code.extend(mov(4, DDRC_REFRESH_REQUEST));
+                    code.extend(mov(5, DDRC_ENTER_SELF_REFRESH));
+                    code.push(0xB900_0085); // str w5, [x4]
+                }
+                code.extend(mov(1, bit << 16));
+                code.push(0xB900_0001); // str w1, [x0]
+                code.push(0x1400_0000); // b .
+            }
+        }
+        let mut flash = vec![0xFF; 0x4_0000];
+        let size = 4 * code.len() as u32;
+        for (index, word) in [1, LOAD, LOAD, size, CODE as u32].into_iter().enumerate() {
+            flash[4 * index..4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        for (index, word) in code.into_iter().enumerate() {
+            flash[CODE + 4 * index..CODE + 4 * index + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        flash
+    }
+
+    fn camera(ending: Ending) -> Machine {
+        let mut m = Machine::default();
+        m.boot_camera(&power_flash(ending)).unwrap();
+        m
+    }
+
+    fn boots(m: &mut Machine) -> u32 {
+        m.bus_mut().read_u32(BOOT_COUNT).unwrap()
+    }
+
+    fn run_seconds(m: &mut Machine, seconds: u64) {
+        for _ in 0..seconds * FRAME_RATE {
+            m.run_frame().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_firmware_turns_the_camera_off_and_on_starts_it_cold() {
+        let mut m = camera(Ending::DropPower);
+        m.send(InputEvent::Power(true));
+        m.run_frame().unwrap();
+        assert!(!m.powered(), "loader1 dropped the hold pin");
+        assert!(!m.status().powered);
+        assert_eq!(boots(&mut m), 1);
+        m.run_frame().unwrap();
+        assert_eq!(boots(&mut m), 1, "nothing runs while off");
+
+        m.send(InputEvent::Power(false));
+        m.send(InputEvent::Power(true));
+        m.run_frame().unwrap();
+        assert_eq!(boots(&mut m), 1, "SRAM starts out cleared");
+    }
+
+    #[test]
+    fn dram_survives_only_a_retention_power_off() {
+        for (ending, kept) in [(Ending::DropPower, 0), (Ending::DropPowerRetained, 0xCAFE)] {
+            let mut m = camera(ending);
+            m.send(InputEvent::Power(true));
+            m.bus_mut().write_u32(DRAM_BASE + 0x100, 0xCAFE).unwrap();
+            m.run_frame().unwrap();
+            assert!(!m.powered());
+            m.send(InputEvent::Power(false));
+            m.send(InputEvent::Power(true));
+            assert_eq!(m.bus_mut().read_u32(DRAM_BASE + 0x100).unwrap(), kept);
+        }
+    }
+
+    #[test]
+    fn the_lever_gives_the_firmware_time_to_turn_off() {
+        let mut m = camera(Ending::Sleep);
+        m.send(InputEvent::Power(true));
+        m.run_frame().unwrap();
+        let held = m.pin_inputs().lock().unwrap().driven(POWER_HOLD_PIN);
+        assert_eq!(held, Some(true));
+        m.send(InputEvent::Power(false));
+        run_seconds(&mut m, 1);
+        assert!(m.powered(), "still shutting down");
+        run_seconds(&mut m, SHUTDOWN_GRACE_SECONDS);
+        assert!(!m.powered(), "the machine cut the power");
+        assert_eq!(m.pin_inputs().lock().unwrap().driven(POWER_HOLD_PIN), None);
+    }
+
+    #[test]
+    fn the_lever_back_on_during_shutdown_leaves_it_to_the_firmware() {
+        let mut m = camera(Ending::Sleep);
+        m.send(InputEvent::Power(true));
+        m.run_frame().unwrap();
+        m.send(InputEvent::Power(false));
+        m.send(InputEvent::Power(true));
+        run_seconds(&mut m, SHUTDOWN_GRACE_SECONDS + 1);
+        assert!(m.powered(), "it never turned off");
+        assert_eq!(boots(&mut m), 1);
+
+        // The firmware goes off all the same: it comes straight back.
+        let marker = SRAM_BASE + 0x30_0100;
+        m.bus_mut().write_u32(marker, 0xCAFE).unwrap();
+        let bit = 1u64 << (POWER_HOLD_PIN - 192);
+        m.bus_mut()
+            .write(PINCTRL_BASE + 0x34, novem_core::AccessSize::Word, bit << 16)
+            .unwrap();
+        run_seconds(&mut m, 1);
+        assert!(m.powered());
+        assert_eq!(m.bus_mut().read_u32(marker).unwrap(), 0, "a fresh boot");
+        assert_eq!(boots(&mut m), 1);
+    }
+
+    #[test]
+    fn power_state_survives_a_saved_state() {
+        let mut m = camera(Ending::Sleep);
+        m.send(InputEvent::Power(true));
+        m.run_frame().unwrap();
+        m.send(InputEvent::Power(false));
+        let bytes = m.save_state().unwrap();
+        let mut other = camera(Ending::Sleep);
+        other.load_state(&bytes).unwrap();
+        assert!(other.powered());
+        run_seconds(&mut other, SHUTDOWN_GRACE_SECONDS + 1);
+        assert!(!other.powered(), "the shutdown deadline came along");
     }
 
     #[test]

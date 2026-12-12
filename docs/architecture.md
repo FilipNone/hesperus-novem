@@ -60,15 +60,17 @@ On Wayland, winit 0.30, which eframe 0.38 uses, doesn't deliver dropped files, s
 3. With no CPU attached, draw the test screen: colour bars, touch crosshair, and shutter state bars. Otherwise scan DISP1 out to the LCD.
 4. On a CPU fault, the machine halts and reports why. Turning the power off and on clears it.
 
+The lever and the power are separate. With firmware booted, turning the lever to OFF only tells the firmware, and the machine keeps running until loader1 drops the power-hold pin (see [Power on and off](hardware.md#power-on-and-off)). Power-on starts the SoC cold: devices reset, SRAM cleared, DRAM cleared unless it was left in self-refresh, translated code dropped, and loader1 copied from flash again as the boot ROM does.
+
 `Machine::run_slice` does the same work a bounded number of instructions at a time instead of a whole frame, for frontends that share the machine with a user interface. It stops early on a halt, so the caller can come back for the next slice.
 
 The CPU clock is a placeholder (1 GHz) until the real SoC clock is known.
 
 ## Speed
 
-Each core interprets instructions, and code that runs often is translated to host code with Cranelift (`crates/novem-core/src/aarch64/jit`). A block covers integer, load/store and branch instructions on one guest page, follows direct branches and loops inside itself, and hands anything else to the interpreter through a helper call. Translation runs on a thread of its own, so the cores keep interpreting while a block is being made. A block never runs past the end of the slice, a timer or an interrupt poll, so the machine state after each instruction is the same as with the interpreter alone. `jit/tests.rs` checks this on random instructions and short random blocks. A write to a page that blocks came from drops every block.
+Each core interprets instructions, and a block that has run 64 times is translated to host code with Cranelift (`crates/novem-core/src/aarch64/jit`). A block covers integer, load/store and branch instructions on one guest page, follows direct branches and loops inside itself, and hands anything else to the interpreter through a helper call. Each core has its own compile threads, (host threads - 2) / 4 of them, between one and four (`NOVEM_JIT_THREADS` overrides it), so the cores keep interpreting while blocks are being made, and finished blocks go into code memory together. A block never runs past the end of the slice, a timer or an interrupt poll, so the machine state after each instruction is the same as with the interpreter alone. `jit/tests.rs` checks this on random instructions and short random blocks. The bus logs which pages that held code were written, and each core drops the blocks from those pages only. A new memory map, or more writes than the log holds, drops every block.
 
-Loads, stores and instruction fetches to RAM go through a per-core table of host page pointers (`aarch64/fast.rs`) instead of the page tables and the bus. Devices, faults and accesses that cross a page take the slow path. Only `fast.rs`, the translator and its code memory use `unsafe`.
+Loads, stores and instruction fetches to RAM go through a per-core table of host page pointers (`aarch64/fast.rs`) instead of the page tables and the bus. Devices, faults and accesses that cross a page take the slow path; a misaligned access within a page doesn't. Only `fast.rs`, the translator and its code memory use `unsafe`.
 
 Time also goes faster when nothing happens:
 
@@ -76,7 +78,7 @@ Time also goes faster when nothing happens:
 - A core only asks the interrupt controller for news after something that can change its answer: a device access that reached the controller or moved an interrupt line, a CPU interface register, an exception or a timer.
 - When every core sleeps in WFI, the machine jumps straight to the earliest timer, device event (`Device::next_event`), scheduled event or queued pin change.
 
-On a Ryzen 9 5900X the time zone prompt appears about 10 seconds after power-on, under one emulated second in. The boot itself is the slowest part, at about a tenth of real time. Live view runs at about 2.1 times real time, and stretches where the application draws many screens on the GPU at about 0.4 times.
+The emulator runs as fast as it can, with no pacing to real time. On a Ryzen 9 5900X the time zone prompt appears about 3 seconds after power-on, under half an emulated second in, while the boot runs at about a seventh of real time. Linux finishes booting behind it at about two thirds of real time, and live view then runs at about 2.4 times real time.
 
 ### Saved states
 

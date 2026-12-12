@@ -370,6 +370,14 @@ fn parse_inputs(spec: &str) -> Result<Vec<(u64, Action)>> {
                 };
                 events.push((at, Action::Send(InputEvent::Shutter(stage))));
             }
+            ["power", state] => {
+                let on = match *state {
+                    "on" => true,
+                    "off" => false,
+                    other => bail!("unknown power state {other}"),
+                };
+                events.push((at, Action::Send(InputEvent::Power(on))));
+            }
             ["save"] => events.push((at, Action::SaveState)),
             ["eject"] => events.push((at, Action::Eject)),
             ["insert"] => events.push((at, Action::Insert)),
