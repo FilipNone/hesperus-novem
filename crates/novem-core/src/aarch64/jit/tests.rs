@@ -24,6 +24,10 @@ impl Rng {
         self.0
     }
 
+    fn vector(&mut self) -> u128 {
+        u128::from(self.next()) << 64 | u128::from(self.next())
+    }
+
     /// Register values that make loads and stores land in RAM often.
     fn value(&mut self) -> u64 {
         match self.next() % 6 {
@@ -58,6 +62,7 @@ struct State {
     far: [u64; 4],
     spsr: [u64; 4],
     pending: [bool; 2],
+    simd: [u128; 32],
 }
 
 fn state(cpu: &Aarch64) -> State {
@@ -74,6 +79,7 @@ fn state(cpu: &Aarch64) -> State {
         far: cpu.far,
         spsr: cpu.spsr,
         pending: [cpu.irq_pending, cpu.fiq_pending],
+        simd: cpu.simd,
     }
 }
 
@@ -94,6 +100,7 @@ fn set_state(cpu: &mut Aarch64, rng: &mut Rng, seed_state: &State, sp_sel: bool)
     cpu.poll_due = false;
     // Pending interrupts: unmasking one leaves the block.
     [cpu.irq_pending, cpu.fiq_pending] = seed_state.pending;
+    cpu.simd = seed_state.simd;
     cpu.irq_line = false;
     cpu.fiq_line = false;
     let _ = rng;
@@ -165,6 +172,27 @@ fn op_name(op: &Op) -> String {
     text.split([' ', '{', '(']).next().unwrap_or("").to_owned()
 }
 
+/// SIMD encodings the translator handles: fixed bits, and the fields a test
+/// may fill at random.
+const VECTOR_FORMS: [(u32, u32); 10] = [
+    // LDR/STR (B to Q) with an unsigned offset, and the unscaled, pre- and
+    // post-indexed and register-offset forms.
+    (0x3D00_0000, 0xC0FF_FFFF),
+    (0x3C00_0000, 0xC0DF_FFFF),
+    (0x3C20_0800, 0xC0DF_F3FF),
+    // LDP/STP of S, D and Q registers.
+    (0x2C00_0000, 0xC1FF_FFFF),
+    // Three-same bitwise ops and ADD/SUB.
+    (0x0E20_1C00, 0x60DF_03FF),
+    (0x0E20_8400, 0x60DF_03FF),
+    // SHL and USHR by an immediate.
+    (0x0F00_5400, 0x407F_03FF),
+    (0x2F00_0400, 0x407F_03FF),
+    // Integer and SIMD forms the translator leaves alone.
+    (0x0E20_0400, 0x60DF_FBFF),
+    (0x0F00_0400, 0x607F_FBFF),
+];
+
 #[test]
 fn translated_instructions_match_the_interpreter() {
     let iterations: usize = std::env::var("NOVEM_JIT_FUZZ")
@@ -180,7 +208,14 @@ fn translated_instructions_match_the_interpreter() {
     let mut image = vec![0u8; RAM_LEN];
     let mut tested = 0;
     while tested < iterations {
-        let insn = rng.next() as u32;
+        // Every fourth word is a SIMD form the translator handles, with
+        // random register and offset fields; random words rarely hit one.
+        let insn = if tested % 4 == 3 {
+            let (base, fields) = VECTOR_FORMS[(rng.next() % VECTOR_FORMS.len() as u64) as usize];
+            base | (rng.next() as u32 & fields)
+        } else {
+            rng.next() as u32
+        };
         // Mostly instructions with their own code, some for the
         // interpreter helper.
         let op = match decode(insn, CODE) {
@@ -224,6 +259,7 @@ fn translated_instructions_match_the_interpreter() {
             far: [0; 4],
             spsr: [0; 4],
             pending: [false; 2],
+            simd: std::array::from_fn(|_| rng.vector()),
         };
         let sp_sel = rng.next() & 1 == 1;
         set_state(&mut slow, &mut rng, &seed, sp_sel);
@@ -245,6 +281,17 @@ fn translated_instructions_match_the_interpreter() {
     }
     // Every kind of instruction came up at least once.
     assert!(seen.len() >= 20, "coverage: {seen:?}");
+    for kind in [
+        "LoadVector",
+        "StoreVector",
+        "LoadVectorPair",
+        "StoreVectorPair",
+        "VectorLogic",
+        "VectorAdd",
+        "VectorShift",
+    ] {
+        assert!(seen.contains_key(kind), "{kind} never came up: {seen:?}");
+    }
 }
 
 #[test]
@@ -342,6 +389,7 @@ fn translated_sequences_match_the_interpreter() {
             far: [0; 4],
             spsr: [0; 4],
             pending: [rng.next().is_multiple_of(4), rng.next().is_multiple_of(4)],
+            simd: std::array::from_fn(|_| rng.vector()),
         };
         let sp_sel = rng.next() & 1 == 1;
         set_state(&mut slow, &mut rng, &seed, sp_sel);

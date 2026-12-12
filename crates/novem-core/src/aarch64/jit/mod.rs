@@ -210,6 +210,7 @@ fn layout() -> Layout {
     use std::mem::offset_of;
     Layout {
         x: offset_of!(Aarch64, x) as i32,
+        simd: offset_of!(Aarch64, simd) as i32,
         sp: offset_of!(Aarch64, sp) as i32,
         pc: offset_of!(Aarch64, pc) as i32,
         flags: [
@@ -227,6 +228,7 @@ fn layout() -> Layout {
         elr_el1: (offset_of!(Aarch64, elr) + 8) as i32,
         esr_el1: (offset_of!(Aarch64, esr) + 8) as i32,
         irq_pending: offset_of!(Aarch64, irq_pending) as i32,
+        fp_allowed: offset_of!(Aarch64, fp_allowed) as i32,
         fiq_pending: offset_of!(Aarch64, fiq_pending) as i32,
         faulted: offset_of!(Context, faulted) as i32,
         table: offset_of!(Context, table) as i32,
@@ -343,6 +345,8 @@ unsafe extern "C" fn helper_exec(
         ctx.faulted = 1;
         return 1;
     }
+    // An MSR may have opened or closed FP and SIMD.
+    cpu.fp_allowed = cpu.check_fp_access().is_ok();
     let after = (
         cpu.el,
         cpu.daif,
@@ -1142,6 +1146,7 @@ impl Aarch64 {
         };
         // What an instruction run by the interpreter helper may change.
         let entry = (self.el, self.tlb.generation, self.timer_check_at);
+        self.fp_allowed = self.check_fp_access().is_ok();
 
         let mut ctx = Context {
             faulted: 0,

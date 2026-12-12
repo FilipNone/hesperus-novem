@@ -246,6 +246,71 @@ pub(super) enum Op {
         signed: bool,
         addr: u64,
     },
+    /// LDR and STR of a SIMD register, 1 to 16 bytes. A load clears the
+    /// rest of the register.
+    LoadVector {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        rt: u8,
+        bytes: u8,
+        addr: Address,
+    },
+    StoreVector {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        rt: u8,
+        bytes: u8,
+        addr: Address,
+    },
+    LoadVectorPair {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        rt: u8,
+        rt2: u8,
+        bytes: u8,
+        addr: Address,
+    },
+    StoreVectorPair {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        rt: u8,
+        rt2: u8,
+        bytes: u8,
+        addr: Address,
+    },
+    /// AND, BIC, ORR, ORN, EOR, BSL, BIT and BIF on 64 or 128 bits; `op`
+    /// is U:size.
+    VectorLogic {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        q: bool,
+        op: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// ADD and SUB on lanes of `8 << size` bits.
+    VectorAdd {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        q: bool,
+        sub: bool,
+        size: u8,
+        rd: u8,
+        rn: u8,
+        rm: u8,
+    },
+    /// SHL and USHR by an immediate, on lanes of `esize` bits.
+    VectorShift {
+        /// The word, for the interpreter when FP and SIMD are trapped.
+        insn: u32,
+        q: bool,
+        left: bool,
+        esize: u8,
+        amount: u8,
+        rd: u8,
+        rn: u8,
+    },
     Branch {
         target: u64,
         link: bool,
@@ -342,12 +407,22 @@ impl Op {
                 | Self::LoadPair { .. }
                 | Self::StorePair { .. }
                 | Self::LoadLiteral { .. }
+                | Self::LoadVector { .. }
+                | Self::StoreVector { .. }
+                | Self::LoadVectorPair { .. }
+                | Self::StoreVectorPair { .. }
         )
     }
 
     /// True for instructions that write memory.
     pub(super) fn stores(&self) -> bool {
-        matches!(self, Self::Store { .. } | Self::StorePair { .. })
+        matches!(
+            self,
+            Self::Store { .. }
+                | Self::StorePair { .. }
+                | Self::StoreVector { .. }
+                | Self::StoreVectorPair { .. }
+        )
     }
 
     /// Whether the instruction reads or writes SP, and whether it writes it.
@@ -365,7 +440,11 @@ impl Op {
             | Self::Store { addr, .. }
             | Self::Prefetch { addr }
             | Self::LoadPair { addr, .. }
-            | Self::StorePair { addr, .. } => {
+            | Self::StorePair { addr, .. }
+            | Self::LoadVector { addr, .. }
+            | Self::StoreVector { addr, .. }
+            | Self::LoadVectorPair { addr, .. }
+            | Self::StoreVectorPair { addr, .. } => {
                 let uses = addr.base == ZR;
                 (uses, uses && addr.writeback)
             }
@@ -386,8 +465,69 @@ pub(super) fn decode(insn: u32, pc: u64) -> Option<Op> {
         0b1010 | 0b1011 => branch_system(insn, pc),
         0b0100 | 0b0110 | 0b1100 | 0b1110 => load_store(insn, pc),
         0b0101 | 0b1101 => data_processing_reg(insn),
+        0b0111 | 0b1111 => vector(insn),
         _ => None,
     }
+}
+
+/// The few Advanced SIMD instructions hot enough to translate: bitwise
+/// ops, lane-wise ADD and SUB, and SHL and USHR by an immediate.
+fn vector(insn: u32) -> Option<Op> {
+    let q = (insn >> 30) & 1 == 1;
+    let u = (insn >> 29) & 1;
+    let rd = reg(insn, 0);
+    let rn = reg(insn, 5);
+    if insn & 0x9F20_0400 == 0x0E20_0400 {
+        let size = ((insn >> 22) & 3) as u8;
+        let rm = reg(insn, 16);
+        return match (insn >> 11) & 0x1F {
+            0x03 => Some(Op::VectorLogic {
+                insn,
+                q,
+                op: (u as u8) << 2 | size,
+                rd,
+                rn,
+                rm,
+            }),
+            // One 64-bit lane in a 64-bit vector is reserved.
+            0x10 if q || size != 3 => Some(Op::VectorAdd {
+                insn,
+                q,
+                sub: u == 1,
+                size,
+                rd,
+                rn,
+                rm,
+            }),
+            _ => None,
+        };
+    }
+    if insn & 0x9F80_0400 == 0x0F00_0400 {
+        let immh = (insn >> 19) & 0xF;
+        if immh == 0 {
+            return None;
+        }
+        let esize = 8u32 << (31 - immh.leading_zeros());
+        if esize == 64 && !q {
+            return None;
+        }
+        let immhb = (insn >> 16) & 0x7F;
+        let (left, amount) = match ((insn >> 11) & 0x1F, u) {
+            (0x0A, 0) => (true, immhb - esize),
+            (0x00, 1) => (false, 2 * esize - immhb),
+            _ => return None,
+        };
+        return Some(Op::VectorShift {
+            insn,
+            q,
+            left,
+            esize: esize as u8,
+            amount: amount as u8,
+            rd,
+            rn,
+        });
+    }
+    None
 }
 
 fn data_processing_imm(insn: u32, pc: u64) -> Option<Op> {
@@ -667,7 +807,11 @@ fn load_store(insn: u32, pc: u64) -> Option<Op> {
         return acquire_release(insn);
     }
     if (insn >> 26) & 1 == 1 {
-        return None;
+        return match (insn >> 27) & 7 {
+            0b101 => vector_pair(insn),
+            0b111 => vector_single(insn),
+            _ => None,
+        };
     }
     match (insn >> 27) & 7 {
         0b011 if (insn >> 24) & 3 == 0 => load_literal(insn, pc),
@@ -774,16 +918,81 @@ fn pair(insn: u32) -> Option<Op> {
     }
 }
 
-fn single(insn: u32) -> Option<Op> {
-    let size = ((insn >> 30) & 3) as u8;
-    let mode = (insn >> 24) & 3;
+fn vector_pair(insn: u32) -> Option<Op> {
+    let mode = (insn >> 23) & 7;
+    let bytes: u8 = match (insn >> 30) & 3 {
+        0b00 => 4,
+        0b01 => 8,
+        0b10 => 16,
+        _ => return None,
+    };
+    if mode > 0b011 {
+        return None;
+    }
+    let imm7 = u64::from((insn >> 15) & 0x7F);
+    let addr = Address {
+        base: reg(insn, 5),
+        offset: Offset::Imm(sign_extend(imm7, 7).wrapping_mul(u64::from(bytes)) as i64),
+        post: mode == 0b001,
+        writeback: mode == 0b001 || mode == 0b011,
+    };
+    let (rt, rt2) = (reg(insn, 0), reg(insn, 10));
+    Some(if (insn >> 22) & 1 == 1 {
+        Op::LoadVectorPair {
+            insn,
+            rt,
+            rt2,
+            bytes,
+            addr,
+        }
+    } else {
+        Op::StoreVectorPair {
+            insn,
+            rt,
+            rt2,
+            bytes,
+            addr,
+        }
+    })
+}
+
+fn vector_single(insn: u32) -> Option<Op> {
     let opc = (insn >> 22) & 3;
+    let bytes: u8 = match ((insn >> 30) & 3, opc) {
+        (0, 0b00 | 0b01) => 1,
+        (0, _) => 16,
+        (size, 0b00 | 0b01) => 1 << size,
+        _ => return None,
+    };
+    let addr = single_address(insn, bytes.trailing_zeros() as u8)?;
+    let rt = reg(insn, 0);
+    Some(if opc & 1 == 1 {
+        Op::LoadVector {
+            insn,
+            rt,
+            bytes,
+            addr,
+        }
+    } else {
+        Op::StoreVector {
+            insn,
+            rt,
+            bytes,
+            addr,
+        }
+    })
+}
+
+/// The address of a single-register load or store whose access is
+/// `1 << scale` bytes.
+fn single_address(insn: u32, scale: u8) -> Option<Address> {
+    let mode = (insn >> 24) & 3;
     let bit21 = (insn >> 21) & 1;
     let base = reg(insn, 5);
-    let addr = match mode {
+    Some(match mode {
         0b01 => Address {
             base,
-            offset: Offset::Imm((u64::from((insn >> 10) & 0xFFF) << size) as i64),
+            offset: Offset::Imm((u64::from((insn >> 10) & 0xFFF) << scale) as i64),
             post: false,
             writeback: false,
         },
@@ -801,7 +1010,7 @@ fn single(insn: u32) -> Option<Op> {
                 offset: Offset::Reg {
                     rm: reg(insn, 16),
                     option,
-                    shift: if (insn >> 12) & 1 == 1 { size } else { 0 },
+                    shift: if (insn >> 12) & 1 == 1 { scale } else { 0 },
                 },
                 post: false,
                 writeback: false,
@@ -833,7 +1042,13 @@ fn single(insn: u32) -> Option<Op> {
             }
         }
         _ => return None,
-    };
+    })
+}
+
+fn single(insn: u32) -> Option<Op> {
+    let size = ((insn >> 30) & 3) as u8;
+    let opc = (insn >> 22) & 3;
+    let addr = single_address(insn, size)?;
     let rt = reg(insn, 0);
     match (size, opc) {
         (_, 0b00) => Some(Op::Store { rt, size, addr }),

@@ -235,7 +235,7 @@ impl Aarch64 {
     }
 
     /// CPACR_EL1.FPEN and the CPTR_ELx.TFP traps.
-    fn check_fp_access(&self) -> Result<(), Trap> {
+    pub(crate) fn check_fp_access(&self) -> Result<(), Trap> {
         let trap = Trap::Sync {
             esr: (0x07 << 26) | (1 << 25) | 0x01E0_0000,
             far: None,

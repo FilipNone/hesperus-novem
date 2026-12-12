@@ -157,6 +157,10 @@ pub struct Aarch64 {
     pub(crate) pc: u64,
     /// The 32 SIMD and floating-point registers.
     pub(crate) simd: [u128; 32],
+    /// Whether FP and SIMD instructions run without a trap, for translated
+    /// code. Worked out when a block starts and after every instruction the
+    /// interpreter runs for one.
+    pub(crate) fp_allowed: bool,
 
     pub(crate) n: bool,
     pub(crate) z: bool,
@@ -315,6 +319,7 @@ impl Aarch64 {
             sp: [0; 4],
             pc: 0,
             simd: [0; 32],
+            fp_allowed: false,
             n: false,
             z: false,
             c: false,

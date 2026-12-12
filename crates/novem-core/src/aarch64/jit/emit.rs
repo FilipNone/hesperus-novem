@@ -42,6 +42,7 @@ pub(super) enum Flow {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Layout {
     pub x: i32,
+    pub simd: i32,
     pub sp: i32,
     pub pc: i32,
     pub flags: [i32; 4],
@@ -54,6 +55,7 @@ pub(super) struct Layout {
     pub elr_el1: i32,
     pub esr_el1: i32,
     pub irq_pending: i32,
+    pub fp_allowed: i32,
     pub fiq_pending: i32,
     pub faulted: i32,
     pub table: i32,
@@ -76,6 +78,8 @@ pub(super) struct Regions {
     pub x: [MemFlagsData; 31],
     pub sp: MemFlagsData,
     pub nzcv: [MemFlagsData; 4],
+    /// The SIMD registers.
+    pub simd: MemFlagsData,
     /// Other core fields and the context.
     pub misc: MemFlagsData,
     /// The page table of host pointers.
@@ -104,10 +108,12 @@ impl Regions {
         let misc = region(36, "core", trusted);
         let table = region(37, "table", trusted);
         let guest = region(38, "guest", MemFlagsData::new().with_notrap());
+        let simd = region(39, "simd", trusted);
         Self {
             x,
             sp,
             nzcv,
+            simd,
             misc,
             table,
             guest,
@@ -161,6 +167,16 @@ fn ones(width: u32) -> u64 {
     }
 }
 
+/// `lane`, `width` bits wide, repeated across 64 bits.
+fn replicate(lane: u64, width: u32) -> u64 {
+    (0..64)
+        .step_by(width as usize)
+        .fold(0, |out, at| out | (lane & ones(width)) << at)
+}
+
+// The SIMD registers are read as two u64 halves.
+const _: () = assert!(cfg!(target_endian = "little"));
+
 fn ror_const(value: u64, amount: u32, width: u32) -> u64 {
     let amount = amount % width;
     let value = value & ones(width);
@@ -201,6 +217,77 @@ impl Emitter<'_, '_> {
             self.b
                 .ins()
                 .store(self.regions.x[reg as usize], value, self.cpu, offset);
+        }
+    }
+
+    /// Half `high` of SIMD register `reg`; the registers are `u128` on a
+    /// little-endian host, so the low half comes first.
+    fn v(&mut self, reg: u8, high: bool) -> Value {
+        let offset = self.layout.simd + 16 * i32::from(reg) + 8 * i32::from(high);
+        self.b
+            .ins()
+            .load(types::I64, self.regions.simd, self.cpu, offset)
+    }
+
+    fn set_v(&mut self, reg: u8, low: Value, high: Value) {
+        let offset = self.layout.simd + 16 * i32::from(reg);
+        let region = self.regions.simd;
+        self.b.ins().store(region, low, self.cpu, offset);
+        self.b.ins().store(region, high, self.cpu, offset + 8);
+    }
+
+    /// Both halves of a vector operand, the high one zero for 64 bits.
+    fn vector_operand(&mut self, reg: u8, q: bool) -> [Value; 2] {
+        let low = self.v(reg, false);
+        let high = if q { self.v(reg, true) } else { self.imm(0) };
+        [low, high]
+    }
+
+    /// Loads `bytes` from `at` into SIMD register `rt`'s halves, in the
+    /// interpreter's order: the low eight bytes before the high eight.
+    fn vector_read(&mut self, at: Value, bytes: u8, index: u32, pc: u64) -> [Value; 2] {
+        if bytes == 16 {
+            let low = self.mem_read(at, 3, index, pc);
+            let next = self.b.ins().iadd_imm_s(at, 8);
+            let high = self.mem_read(next, 3, index, pc);
+            [low, high]
+        } else {
+            let low = self.mem_read(at, bytes.trailing_zeros() as u8, index, pc);
+            [low, self.imm(0)]
+        }
+    }
+
+    fn vector_write(&mut self, at: Value, rt: u8, bytes: u8, index: u32, pc: u64) {
+        let low = self.v(rt, false);
+        if bytes == 16 {
+            let high = self.v(rt, true);
+            self.mem_write(at, low, 3, index, pc);
+            let next = self.b.ins().iadd_imm_s(at, 8);
+            self.mem_write(next, high, 3, index, pc);
+        } else {
+            self.mem_write(at, low, bytes.trailing_zeros() as u8, index, pc);
+        }
+    }
+
+    /// Lane-wise ADD or SUB of one 64-bit half, with the top bit of every
+    /// lane in `top` keeping carries inside their lanes.
+    fn lanes_add(&mut self, a: Value, b: Value, top: u64, sub: bool) -> Value {
+        let low = !top as i64;
+        if sub {
+            let lifted = self.b.ins().bor_imm_s(a, top as i64);
+            let taken = self.b.ins().band_imm_s(b, low);
+            let raw = self.b.ins().isub(lifted, taken);
+            let not_b = self.b.ins().bnot(b);
+            let tops = self.b.ins().bxor(a, not_b);
+            let tops = self.b.ins().band_imm_s(tops, top as i64);
+            self.b.ins().bxor(raw, tops)
+        } else {
+            let a_low = self.b.ins().band_imm_s(a, low);
+            let b_low = self.b.ins().band_imm_s(b, low);
+            let raw = self.b.ins().iadd(a_low, b_low);
+            let tops = self.b.ins().bxor(a, b);
+            let tops = self.b.ins().band_imm_s(tops, top as i64);
+            self.b.ins().bxor(raw, tops)
         }
     }
 
@@ -1339,22 +1426,158 @@ impl Emitter<'_, '_> {
                 let cpu = self.cpu;
                 self.b.ins().store(self.regions.misc, value, cpu, offset);
             }
+            Op::LoadVector {
+                insn,
+                rt,
+                bytes,
+                addr,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let (base, moved) = self.address(addr.base, addr.offset);
+                let at = if addr.post { base } else { moved };
+                let [low, high] = self.vector_read(at, bytes, index, pc);
+                self.set_v(rt, low, high);
+                if addr.writeback {
+                    self.set_x_or_sp(addr.base, moved);
+                }
+            }
+            Op::StoreVector {
+                insn,
+                rt,
+                bytes,
+                addr,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let (base, moved) = self.address(addr.base, addr.offset);
+                let at = if addr.post { base } else { moved };
+                self.vector_write(at, rt, bytes, index, pc);
+                if addr.writeback {
+                    self.set_x_or_sp(addr.base, moved);
+                }
+            }
+            Op::LoadVectorPair {
+                insn,
+                rt,
+                rt2,
+                bytes,
+                addr,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let (base, moved) = self.address(addr.base, addr.offset);
+                let at = if addr.post { base } else { moved };
+                let second_at = self.b.ins().iadd_imm_s(at, i64::from(bytes));
+                let [low, high] = self.vector_read(at, bytes, index, pc);
+                let [low2, high2] = self.vector_read(second_at, bytes, index, pc);
+                self.set_v(rt, low, high);
+                self.set_v(rt2, low2, high2);
+                if addr.writeback {
+                    self.set_x_or_sp(addr.base, moved);
+                }
+            }
+            Op::StoreVectorPair {
+                insn,
+                rt,
+                rt2,
+                bytes,
+                addr,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let (base, moved) = self.address(addr.base, addr.offset);
+                let at = if addr.post { base } else { moved };
+                let second_at = self.b.ins().iadd_imm_s(at, i64::from(bytes));
+                self.vector_write(at, rt, bytes, index, pc);
+                self.vector_write(second_at, rt2, bytes, index, pc);
+                if addr.writeback {
+                    self.set_x_or_sp(addr.base, moved);
+                }
+            }
+            Op::VectorLogic {
+                insn,
+                q,
+                op,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let n = self.vector_operand(rn, q);
+                let m = self.vector_operand(rm, q);
+                let d = self.vector_operand(rd, q);
+                let mut out = [n[0]; 2];
+                for half in 0..2 {
+                    let (n, m, d) = (n[half], m[half], d[half]);
+                    let ins = self.b.ins();
+                    out[half] = match op {
+                        0 => ins.band(n, m),
+                        1 => ins.band_not(n, m),
+                        2 => ins.bor(n, m),
+                        3 => ins.bor_not(n, m),
+                        4 => ins.bxor(n, m),
+                        // BSL, BIT and BIF pick bits by a mask.
+                        5 => ins.bitselect(d, n, m),
+                        6 => ins.bitselect(m, n, d),
+                        _ => ins.bitselect(m, d, n),
+                    };
+                }
+                // A 64-bit operation clears the top half, whatever ORN
+                // makes of the zeros there.
+                let high = if q { out[1] } else { self.imm(0) };
+                self.set_v(rd, out[0], high);
+            }
+            Op::VectorAdd {
+                insn,
+                q,
+                sub,
+                size,
+                rd,
+                rn,
+                rm,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let n = self.vector_operand(rn, q);
+                let m = self.vector_operand(rm, q);
+                let top = replicate(1 << ((8 << size) - 1), 8 << size);
+                let low = self.lanes_add(n[0], m[0], top, sub);
+                let high = if q {
+                    self.lanes_add(n[1], m[1], top, sub)
+                } else {
+                    self.imm(0)
+                };
+                self.set_v(rd, low, high);
+            }
+            Op::VectorShift {
+                insn,
+                q,
+                left,
+                esize,
+                amount,
+                rd,
+                rn,
+            } => {
+                self.fp_guard(insn, index, pc);
+                let n = self.vector_operand(rn, q);
+                let (esize, amount) = (u32::from(esize), u32::from(amount));
+                let lane = ones(esize);
+                let mut out = [n[0]; 2];
+                for half in 0..2 {
+                    out[half] = if amount >= esize {
+                        // USHR by the lane width leaves nothing.
+                        self.imm(0)
+                    } else if left {
+                        let shifted = self.b.ins().ishl_imm_s(n[half], i64::from(amount));
+                        let keep = replicate((lane << amount) & lane, esize);
+                        self.b.ins().band_imm_s(shifted, keep as i64)
+                    } else {
+                        let shifted = self.b.ins().ushr_imm_s(n[half], i64::from(amount));
+                        let keep = replicate(lane >> amount, esize);
+                        self.b.ins().band_imm_s(shifted, keep as i64)
+                    };
+                }
+                let high = if q { out[1] } else { self.imm(0) };
+                self.set_v(rd, out[0], high);
+            }
             Op::Interp { insn } => {
-                let insn = self.b.ins().iconst(types::I32, i64::from(insn));
-                let at = self.counted(index);
-                let at = self.b.ins().ireduce(types::I32, at);
-                let pc_value = self.imm(pc);
-                let call = self
-                    .b
-                    .ins()
-                    .call(self.exec, &[self.cpu, self.ctx, insn, at, pc_value]);
-                let stop = self.b.inst_results(call)[0];
-                self.check_fault(index, pc);
-                let cpu = self.cpu;
-                let next = self
-                    .b
-                    .ins()
-                    .load(types::I64, self.regions.misc, cpu, self.layout.pc);
+                let (stop, next) = self.interpret(insn, index, pc);
                 self.leave_if(stop, next, index + 1, STATUS_STOP, pc);
             }
             Op::BranchReg { rn, link } => {
@@ -1395,6 +1618,45 @@ impl Emitter<'_, '_> {
             }
             _ => unreachable!("only direct and conditional branches stay inside a block"),
         }
+    }
+
+    /// Runs `insn` in the interpreter. Returns its request to stop and
+    /// the PC after it; a fault has already left the block.
+    fn interpret(&mut self, insn: u32, index: u32, pc: u64) -> (Value, Value) {
+        let insn = self.b.ins().iconst(types::I32, i64::from(insn));
+        let at = self.counted(index);
+        let at = self.b.ins().ireduce(types::I32, at);
+        let pc_value = self.imm(pc);
+        let call = self
+            .b
+            .ins()
+            .call(self.exec, &[self.cpu, self.ctx, insn, at, pc_value]);
+        let stop = self.b.inst_results(call)[0];
+        self.check_fault(index, pc);
+        let cpu = self.cpu;
+        let next = self
+            .b
+            .ins()
+            .load(types::I64, self.regions.misc, cpu, self.layout.pc);
+        (stop, next)
+    }
+
+    /// Hands a SIMD instruction to the interpreter, and leaves after it,
+    /// while FP and SIMD are trapped; the interpreter raises the trap.
+    fn fp_guard(&mut self, insn: u32, index: u32, pc: u64) {
+        let cpu = self.cpu;
+        let allowed =
+            self.b
+                .ins()
+                .uload8(types::I32, self.regions.misc, cpu, self.layout.fp_allowed);
+        let run = self.b.create_block();
+        let trapped = self.b.create_block();
+        self.b.set_cold_block(trapped);
+        self.b.ins().brif(allowed, run, &[], trapped, &[]);
+        self.b.switch_to_block(trapped);
+        let (_, next) = self.interpret(insn, index, pc);
+        self.leave(next, index + 1, STATUS_STOP, pc);
+        self.b.switch_to_block(run);
     }
 
     fn field_offset(&self, field: Field) -> i32 {
