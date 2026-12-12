@@ -23,6 +23,8 @@ struct Cli {
     command: Command,
 }
 
+// Parsed once at start-up, so the size of `Run` doesn't matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Firmware container tools.
@@ -107,6 +109,10 @@ enum Command {
         /// --input saves it next to this path during the run.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// Write the flash chip out as an installed flash image after the
+        /// run, with everything the camera wrote to it. Needs --camera.
+        #[arg(long)]
+        save_flash: Option<PathBuf>,
         /// Start the camera's clock at this local time, as
         /// `2026-01-01T12:00:00`, or `now`. Runs are repeatable only with
         /// a fixed time, so the default is 2026-01-01 12:00.
@@ -170,6 +176,16 @@ enum FwCommand {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show or change the firmware version an installed flash image
+    /// reports. A lower one lets the camera install an update of the
+    /// version it runs, to test the update.
+    Version {
+        /// Installed flash image, changed in place.
+        flash: PathBuf,
+        /// New version, such as 2.0.
+        #[arg(long)]
+        set: Option<String>,
+    },
 }
 
 fn parse_number(s: &str) -> Result<u64, String> {
@@ -213,6 +229,7 @@ fn main() -> Result<()> {
             !no_verify_signature,
             dry_run,
         ),
+        Command::Fw(FwCommand::Version { flash, set }) => fw_version(&flash, set.as_deref()),
         Command::Probe {
             file,
             offset,
@@ -240,6 +257,7 @@ fn main() -> Result<()> {
             lcd,
             load_state,
             save_state,
+            save_flash,
             clock,
             card,
         } => run(
@@ -258,6 +276,7 @@ fn main() -> Result<()> {
             States {
                 load: load_state.as_deref(),
                 save: save_state.as_deref(),
+                flash: save_flash.as_deref(),
             },
             clock.as_deref(),
             card.as_deref(),
@@ -265,11 +284,12 @@ fn main() -> Result<()> {
     }
 }
 
-/// Where `run` loads and saves machine states.
+/// Where `run` loads and saves machine states, and writes the flash.
 #[derive(Debug, Clone, Copy)]
 struct States<'a> {
     load: Option<&'a Path>,
     save: Option<&'a Path>,
+    flash: Option<&'a Path>,
 }
 
 /// Something `--input` asks for at a point in the run.
@@ -284,6 +304,42 @@ enum Action {
 
 /// Instructions between the press and release of a `tap`.
 const TAP_INSTRUCTIONS: u64 = 400_000_000;
+
+fn fw_version(path: &Path, set: Option<&str>) -> Result<()> {
+    use novem_s9::install::{installed_version, parse_version, set_installed_version};
+    let show = |version: u16| format!("{}.{:02x}", version >> 8, version & 0xFF);
+    let mut flash = read(path)?;
+    let Some(new) = set else {
+        let version = installed_version(&flash).context("no version block in this flash image")?;
+        println!("Version       {}", show(version));
+        return Ok(());
+    };
+    let version =
+        parse_version(new).with_context(|| format!("'{new}' isn't a version like 2.0"))?;
+    let old = set_installed_version(&mut flash, version)?;
+    fs::write(path, &flash).with_context(|| format!("writing {}", path.display()))?;
+    println!("Version       {} -> {}", show(old), show(version));
+    Ok(())
+}
+
+/// Writes the camera's flash chip to `path` as an installed flash image.
+fn save_flash(machine: &Machine, path: &Path) -> Result<()> {
+    let Some(nand) = machine.flash() else {
+        bail!("--save-flash needs a --camera run");
+    };
+    let image = nand
+        .lock()
+        .map_err(|_| anyhow::anyhow!("flash lock poisoned"))?
+        .export_image()
+        .context("the flash has no valid partition table")?;
+    fs::write(path, &image).with_context(|| format!("writing {}", path.display()))?;
+    println!(
+        "Flash         {} ({} MiB)",
+        path.display(),
+        image.len() >> 20
+    );
+    Ok(())
+}
 
 /// A card built from `folder`, and what was on it, for [`sync_card`].
 fn build_card(folder: &Path) -> Result<(novem_core::sd::SdCard, Baseline)> {
@@ -1233,6 +1289,9 @@ fn run(
         }
         if let Some(path) = states.save {
             save_state(&machine, path)?;
+        }
+        if let Some(path) = states.flash {
+            save_flash(&machine, path)?;
         }
         Ok(())
     })();

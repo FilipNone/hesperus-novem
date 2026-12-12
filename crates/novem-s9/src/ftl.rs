@@ -25,9 +25,10 @@
 //! - Logical sector 0 holds a master boot record. Partition 0 starts at
 //!   sector 0x400: loader1 reads `compress_pr` at partition sector 0x16600,
 //!   and the update writes it at flash address 0x2D40000. Partition 1 holds
-//!   loader1's saved DDR training; where it sits on a real camera isn't
-//!   known, so it gets the free sectors 0x100 to 0x1FF and starts empty,
-//!   which makes loader1 train and save it on the first boot.
+//!   loader1's saved DDR training. It gets the free sectors 0x100 to 0x1FF
+//!   and starts empty, which makes loader1 train and save it on the first
+//!   boot. The camera's own update writes a different record, partition 0
+//!   at sector 0x100 and partition 1 at 0x78000; the firmware takes either.
 //!
 //! The tag layout, the reserved blocks, the 2000 logical blocks and the MBR
 //! checks come from loader1's FTL (mount at 0x0820AD04 and the block scan
@@ -103,6 +104,31 @@ impl std::fmt::Debug for NandArray {
             .field("written", &self.written.len())
             .field("erased", &self.erased.len())
             .finish()
+    }
+}
+
+/// Flash address of partition 0, where the loader1 blocks end.
+const FLASH_BASE: usize = RESERVED_BLOCKS as usize * BLOCK_SIZE;
+
+/// A [`NandArray`] read by flash address.
+#[derive(Debug)]
+pub struct FlashView<'a> {
+    nand: &'a NandArray,
+    blocks: HashMap<u32, u32>,
+    /// Partition 0's first byte in the FTL's logical space.
+    start: usize,
+}
+
+impl FlashView<'_> {
+    /// Fills `out` from flash address `address` on.
+    pub fn read(&self, address: usize, out: &mut [u8]) {
+        let below = FLASH_BASE.saturating_sub(address).min(out.len());
+        let (raw, logical) = out.split_at_mut(below);
+        if !raw.is_empty() {
+            raw.copy_from_slice(&self.nand.read_bytes(address, raw.len()));
+        }
+        let from = address.max(FLASH_BASE) - FLASH_BASE + self.start;
+        self.nand.read_logical(&self.blocks, from, logical);
     }
 }
 
@@ -252,6 +278,89 @@ impl NandArray {
         novem_core::state::encode(&(written, erased)).unwrap_or_default()
     }
 
+    /// The logical block each physical block holds, by the FTL tag in its
+    /// first page. When two blocks claim one logical block, the later
+    /// sequence number wins, counted modulo 256.
+    pub fn logical_blocks(&self) -> HashMap<u32, u32> {
+        let mut found: HashMap<u32, (u32, u8)> = HashMap::new();
+        for physical in RESERVED_BLOCKS..BLOCKS {
+            let page = self.read(physical * PAGES_PER_BLOCK);
+            let tag = page.meta;
+            if !page.programmed || tag[0] != 0 {
+                continue;
+            }
+            let logical = u32::from(tag[1]) << 8 | u32::from(tag[2]);
+            if logical >= LOGICAL_BLOCKS {
+                continue;
+            }
+            let newer = found
+                .get(&logical)
+                .is_none_or(|&(_, sequence)| tag[3].wrapping_sub(sequence) as i8 > 0);
+            if newer {
+                found.insert(logical, (physical, tag[3]));
+            }
+        }
+        found
+            .into_iter()
+            .map(|(logical, (physical, _))| (logical, physical))
+            .collect()
+    }
+
+    /// Bytes of the FTL's logical space from `offset` on, unmapped blocks
+    /// reading as all ones.
+    pub fn read_logical(&self, blocks: &HashMap<u32, u32>, offset: usize, out: &mut [u8]) {
+        let mut done = 0;
+        while done < out.len() {
+            let at = offset + done;
+            let inner = at % PAGE_SIZE;
+            let take = (PAGE_SIZE - inner).min(out.len() - done);
+            let chunk = &mut out[done..done + take];
+            let logical = (at / BLOCK_SIZE) as u32;
+            let index = (at % BLOCK_SIZE / PAGE_SIZE) as u32;
+            match blocks.get(&logical) {
+                Some(physical) => {
+                    let page = self.read(physical * PAGES_PER_BLOCK + index);
+                    chunk.copy_from_slice(&page.data[inner..inner + take]);
+                }
+                None => chunk.fill(0xFF),
+            }
+            done += take;
+        }
+    }
+
+    /// The array read by flash address, the way an installed image is laid
+    /// out: loader1's blocks as they are, and partition 0 of the FTL from
+    /// flash address 0x80000 on, wherever its master boot record puts it.
+    /// A firmware update writes a record of its own, with partition 0 at
+    /// sector 0x100. `None` without a valid record.
+    pub fn flash_view(&self) -> Option<FlashView<'_>> {
+        let blocks = self.logical_blocks();
+        let mut mbr = [0u8; SECTOR_SIZE];
+        self.read_logical(&blocks, 0, &mut mbr);
+        if mbr[0x1FE..] != [0x55, 0xAA] {
+            return None;
+        }
+        let sector = u32::from_le_bytes(mbr[0x1C6..0x1CA].try_into().ok()?);
+        Some(FlashView {
+            nand: self,
+            blocks,
+            start: sector as usize * SECTOR_SIZE,
+        })
+    }
+
+    /// The whole array as an installed flash image, see
+    /// [`NandArray::flash_view`].
+    pub fn export_image(&self) -> Option<Vec<u8>> {
+        let view = self.flash_view()?;
+        let end = LOGICAL_BLOCKS as usize * BLOCK_SIZE;
+        let len = (FLASH_BASE + end)
+            .saturating_sub(view.start)
+            .min(crate::install::FLASH_LEN);
+        let mut image = vec![0xFF; len];
+        view.read(0, &mut image);
+        Some(image)
+    }
+
     /// Restores [`NandArray::save_overlay`] over the same image.
     pub fn load_overlay(&mut self, bytes: &[u8]) -> novem_core::StateResult<()> {
         let (written, erased): (Vec<(u32, Page)>, Vec<u32>) = novem_core::state::decode(bytes)?;
@@ -321,6 +430,52 @@ mod tests {
         assert_eq!(start, PROGRAM_PARTITION_SECTOR);
         // Partition sector 0x16600 is flash address 0x2D40000, compress_pr.
         assert_eq!((start + 0x16600) as usize * SECTOR_SIZE, 0x2D4_0000);
+    }
+
+    #[test]
+    fn an_untouched_array_exports_its_image() {
+        let mut flash = vec![0xFF; BLOCK_SIZE * 12];
+        flash[..16].fill(0x11);
+        flash[0x80000 + 7] = 0x44;
+        flash[9 * BLOCK_SIZE + PAGE_SIZE + 3] = 0x99;
+        let nand = NandArray::from_image(flash.clone());
+        let exported = nand.export_image().unwrap();
+        assert_eq!(exported[..flash.len()], flash[..]);
+        assert!(exported[flash.len()..].iter().all(|b| *b == 0xFF));
+    }
+
+    #[test]
+    fn export_follows_the_newest_copy_and_the_record() {
+        let mut nand = NandArray::from_image(image());
+        // Logical block 6 copied to a free block with a later sequence,
+        // and a record that starts partition 0 at sector 0x100.
+        let free = 100;
+        let mut first = vec![0u8; PAGE_SIZE];
+        first[0] = 0xAB;
+        nand.program(free * PAGES_PER_BLOCK, &first, &[0, 0, 6, 1, 0, 0, 0, 0]);
+        let mut mbr = master_boot_record();
+        mbr[0x1C6..0x1CA].copy_from_slice(&0x100u32.to_le_bytes());
+        let mut page = vec![0xFF; PAGE_SIZE];
+        page[..SECTOR_SIZE].copy_from_slice(&mbr);
+        nand.erase(RESERVED_BLOCKS);
+        nand.program(
+            RESERVED_BLOCKS * PAGES_PER_BLOCK,
+            &page,
+            &[0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let blocks = nand.logical_blocks();
+        assert_eq!(blocks[&6], free);
+        let exported = nand.export_image().unwrap();
+        assert_eq!(exported[..16], [0x11; 16], "loader1 as it was");
+        let mut piece = [0u8; 4];
+        nand.flash_view()
+            .unwrap()
+            .read(0x80000 + 4 * BLOCK_SIZE - 0x20000 + 3, &mut piece);
+        assert_eq!(piece, [0xFF, 0xFF, 0x44, 0xFF], "unaligned reads");
+        // Flash address 0x80000 is partition byte 0, logical 0x20000.
+        let at = |logical: usize| 0x80000 + logical - 0x20000;
+        assert_eq!(exported[at(6 * BLOCK_SIZE)], 0xAB);
+        assert_eq!(exported[at(4 * BLOCK_SIZE) + 5], 0x44);
     }
 
     #[test]

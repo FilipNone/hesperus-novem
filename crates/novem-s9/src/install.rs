@@ -44,6 +44,8 @@ pub enum InstallError {
     Firmware(#[from] FirmwareError),
     #[error("{path}: {message}")]
     Io { path: PathBuf, message: String },
+    #[error("no firmware version block where stage 0 keeps it")]
+    NoVersion,
 }
 
 fn explain(error: &FirmwareError) -> String {
@@ -422,6 +424,59 @@ pub fn remove(files: &CameraFiles) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// Where stage 0, the first image in the program partition's boot table,
+/// keeps the firmware version: 0x10000 bytes in (VA 0x10F936000 in 2.1).
+/// The halfword at +0 is the version the menu shows and +8 the one the
+/// updater compares an update's against (0x11C9F0280), both as BCD, 0x0210
+/// for 2.1. Nothing checks them at boot.
+const VERSION_IN_STAGE0: usize = 0x1_0000;
+
+fn version_block(flash: &[u8]) -> Option<usize> {
+    let program = crate::ftl::PROGRAM_PARTITION_SECTOR as usize * crate::ftl::SECTOR_SIZE;
+    let table = crate::boot::parse_boot_table(flash.get(program..)?).ok()?;
+    let at = program + usize::try_from(table.first()?.offset()).ok()? + VERSION_IN_STAGE0;
+    let block = flash.get(at..at + 10)?;
+    let shown = u16::from_le_bytes([block[0], block[1]]);
+    let compared = u16::from_le_bytes([block[8], block[9]]);
+    let bcd = |v: u16| v != 0 && (0..4).all(|digit| (v >> (4 * digit)) & 0xF <= 9);
+    (shown == compared && bcd(shown)).then_some(at)
+}
+
+/// The firmware version an installed flash image reports, as BCD.
+pub fn installed_version(flash: &[u8]) -> Option<u16> {
+    let at = version_block(flash)?;
+    Some(u16::from_le_bytes([flash[at], flash[at + 1]]))
+}
+
+/// Changes the version an installed flash image reports, so the camera
+/// offers to install an update of the version it really runs. Returns the
+/// version it had.
+pub fn set_installed_version(flash: &mut [u8], version: u16) -> Result<u16, InstallError> {
+    let at = version_block(flash).ok_or(InstallError::NoVersion)?;
+    let old = u16::from_le_bytes([flash[at], flash[at + 1]]);
+    for field in [at, at + 8] {
+        flash[field..field + 2].copy_from_slice(&version.to_le_bytes());
+    }
+    Ok(old)
+}
+
+/// `2.1`, `2.10` or `1.05` as the BCD the camera stores, 0x0210 or 0x0105.
+pub fn parse_version(text: &str) -> Option<u16> {
+    let (major, minor) = text.trim().split_once('.')?;
+    let digits = |part: &str| {
+        part.chars()
+            .map(|c| c.to_digit(10))
+            .collect::<Option<Vec<_>>>()
+    };
+    let (major, mut minor) = (digits(major)?, digits(minor)?);
+    if major.is_empty() || major.len() > 2 || minor.is_empty() || minor.len() > 2 {
+        return None;
+    }
+    minor.resize(2, 0);
+    let value = major.iter().chain(&minor).fold(0u32, |out, d| out << 4 | d);
+    u16::try_from(value).ok()
+}
+
 /// Writes beside `path` and renames over it, so a crash never leaves half a
 /// file under the real name.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
@@ -679,5 +734,54 @@ mod tests {
         let error = install(&update, &keys, &files, |_| {}).unwrap_err();
         assert!(error.to_string().contains("Download it again"), "{error}");
         assert!(!files.flash().exists());
+    }
+
+    /// A flash image whose boot table puts stage 0 two blocks into the
+    /// program partition, with a version block for `version`.
+    fn versioned_flash(version: u16) -> Vec<u8> {
+        let program = 0x80000;
+        let mut flash = vec![0xFF; 0xC0000];
+        flash[program..program + 64].fill(0);
+        flash[program..program + 8].copy_from_slice(&0x4_0000_0000u64.to_le_bytes());
+        flash[program + 16..program + 20].copy_from_slice(&2u32.to_le_bytes());
+        flash[program + 20..program + 24].copy_from_slice(&0x100u32.to_le_bytes());
+        let block = program + 0x400 + VERSION_IN_STAGE0;
+        flash[block..block + 2].copy_from_slice(&version.to_le_bytes());
+        flash[block + 8..block + 10].copy_from_slice(&version.to_le_bytes());
+        flash
+    }
+
+    #[test]
+    fn the_installed_version_can_be_lowered() {
+        let mut flash = versioned_flash(0x0210);
+        assert_eq!(installed_version(&flash), Some(0x0210));
+        assert_eq!(set_installed_version(&mut flash, 0x0200).unwrap(), 0x0210);
+        assert_eq!(installed_version(&flash), Some(0x0200));
+        let block = 0x80400 + VERSION_IN_STAGE0;
+        assert_eq!(flash[block + 8..block + 10], [0x00, 0x02]);
+    }
+
+    #[test]
+    fn something_else_where_the_version_goes_is_left_alone() {
+        let mut flash = versioned_flash(0x0210);
+        flash[0x80400 + VERSION_IN_STAGE0 + 8] = 0x11;
+        assert!(installed_version(&flash).is_none());
+        assert!(matches!(
+            set_installed_version(&mut flash, 0x0200),
+            Err(InstallError::NoVersion)
+        ));
+        assert!(set_installed_version(&mut [0xFF; 0x100], 0x0200).is_err());
+    }
+
+    #[test]
+    fn versions_read_as_the_camera_stores_them() {
+        assert_eq!(parse_version("2.1"), Some(0x0210));
+        assert_eq!(parse_version("2.10"), Some(0x0210));
+        assert_eq!(parse_version("2.0"), Some(0x0200));
+        assert_eq!(parse_version("1.05"), Some(0x0105));
+        assert_eq!(parse_version("12.34"), Some(0x1234));
+        for bad in ["2", "2.", ".1", "2.100", "a.1", "123.4"] {
+            assert_eq!(parse_version(bad), None, "{bad}");
+        }
     }
 }

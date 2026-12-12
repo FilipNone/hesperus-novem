@@ -1696,6 +1696,11 @@ impl Machine {
         self.powered
     }
 
+    /// The flash chip of a whole-camera boot.
+    pub fn flash(&self) -> Option<&SharedNand> {
+        self.camera.as_ref()
+    }
+
     fn lever_on(&mut self) {
         if self.powered {
             // The firmware may stop turning itself off. If it goes off all

@@ -2472,6 +2472,7 @@ name = "novem-s9"
 version = "0.7.2"
 dependencies = [
  "fatfs",
+ "image",
  "novem-core",
  "novem-firmware",
  "postcard",

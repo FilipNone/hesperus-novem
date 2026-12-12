@@ -11,6 +11,7 @@
 | `0x000` | 4 | Magic `UPD\0` |
 | `0x004` | 4 | Block size, 512 |
 | `0x00C` | 16 | Model ID, ASCII, zero padded (`MC8259` on the S9) |
+| `0x01C` | 2 | Version, BCD, `0x0210` for 2.1; the halfword after it repeats it |
 | `0x024` | 4 | Build stamp, BCD `MMDDhhmm` |
 | `0x038` | 4 | Offset of the inner image, `0x200` |
 | `0x03C` | 4 | Size of the inner image |
@@ -74,13 +75,25 @@ The download is a ZIP holding one `.bin`, named for the version: `S9___V21.zip` 
 
 `crates/novem-firmware/src/package.rs` reads the ZIP or a bare file and returns the firmware inside, recognised by its magic rather than its name, so a renamed file or a macOS `__MACOSX` entry doesn't fool it. `crates/novem-s9/src/install.rs` picks the update whose model ID is `MC8259`, refuses other models and lens files with a message that names them, and installs it into a fresh 256 MiB flash image filled with `0xFF`, the size `novem fw apply` creates.
 
+### The update in the camera
+
+Traced in the emulator with firmware 2.1:
+
+- Firmware Update looks in the card's root for `S9___V??.BIN`, the prefix coming from `eep_fix`, and takes the first match (`dsc_firmfile.c`, `0x11F173E50`). It reads only the first sector, checks the magic, the sizes and the model ID, and offers the version from header `+0x1C`. The card is read through Linux's `sdd.ko`, the FAT code is the RTOS's own. With two files on the card it still offered one.
+- It refuses the version the camera already runs. The camera's version is a BCD halfword in stage 0, `0x10000` bytes into the first image of the program partition's boot table (flash `0x90200` in 2.1): `+0` is the one Firmware Version shows, `+8` the one the updater compares (`0x11C9F0280`). Nothing checks them at boot.
+- After Yes it reads the whole file into DRAM and checks the CRC, the signature and the digests in software (`0x11CB2D090`). It asks the sub-microcontroller for its board ID and version with command `0x03` (`0x11CB2E8D0`): the board has to be `0x0F`, and a version other than the one in the `usbcharge` partition makes it update the controller first.
+- It then writes everything itself. `loader1` goes to the four raw blocks, a new MBR puts partition 0 at sector `0x100` and partition 1 at `0x78000`, and the rest goes through the FTL. Settings partitions (`eep_*`, `history`, `lens_hist`, `wifi_info`, `menu_save`) are merged with what the camera holds rather than replaced, and `lut_data`, which the camera builds at run time, is left as it is.
+- It ends with a chip reset with reason `{0x100, 0, 0, 0}` through stage 0's `0x10F93C8A0`, so the camera starts again without turning off.
+
+Only 2.1 can be downloaded, and the camera won't install the version it runs, so the emulator tests the update by lowering the installed version in a copy of the flash first (`novem fw version --set`). The file and its checks stay as they are. `crates/novem-s9/tests/firmware_update.rs` boots that copy with the file on a card, goes through the first-start prompts and the menu like a user, and waits for the camera to write 2.10 back. Every partition except the ones it merges or leaves alone then matches a fresh `novem fw apply`, and the result boots. Each run takes about two minutes, a minute of it the update itself.
+
 ### What's in an S9 image
 
 55 entries: 42 encrypted, 13 verbatim and 4 with size 0 (`boot`, `loader2`, `loader3`, `storage`). The nine non-empty verbatim partitions are filler, all zeros except `menu_save` and `mbr_dummy_d`, which are `0xFF`. The destination addresses tile `0x0` to `0xA5E0000`, with gaps for alignment; `loader1` is at `0x0` and the 44.75 MiB `program` at `0x80000`.
 
 ### Still unknown
 
-- The outer header fields at `+0x1C`, `+0x20`, `+0x2C` and `+0x34`.
+- The outer header fields at `+0x20`, `+0x2C` and `+0x34`.
 - The first entry of the boot table inside the `program` partition: its third and fourth fields do not repeat the way the other entries do.
 
 ## Lens firmware (PLF)
@@ -96,6 +109,8 @@ novem fw info <file> [--entropy] [--json]
 novem fw extract <file> --partition boot --partition loader1
 novem fw decrypt <file> --out <dir> --key-file <path>
 novem fw apply <file> --flash <path> --key-file <path> --pubkey <path> [--dry-run]
+novem fw version <flash> [--set 2.0]
+novem run --camera --flash <flash> --card <dir> ... --save-flash <out.bin>
 novem probe <file> --offset 0x80000 --length 0x100000
 ```
 
@@ -104,5 +119,15 @@ novem probe <file> --offset 0x80000 --length 0x100000
 `novem fw decrypt` writes every partition's plaintext as `<index>_<name>_<size>.bin` plus a `manifest.json` with the SHA-256 of each file. It refuses an image with encrypted partitions unless it is given a key.
 
 `novem fw apply` verifies an update and writes it into a raw flash image, creating the file at 256 MiB filled with `0xFF` if it does not exist. `--dry-run` runs every check and prints the report without touching the file. The signature check needs `--pubkey`; `--no-verify-signature` skips it and leaves the per-partition digests in place.
+
+`novem fw version` prints the version an installed flash image reports, and `--set` changes it in place. `novem run --save-flash` writes the emulated flash chip out after a run as an installed flash image, with everything the camera wrote, laid out by the MBR the camera left. It can be compared with `novem fw apply`'s output or booted again.
+
+The update test needs `private/camera/flash.bin` and the same version's file in `private/firmware/body`:
+
+```sh
+cargo test -p novem-s9 --release --test firmware_update -- --ignored --nocapture
+```
+
+It works on copies and leaves its screens in `target/firmware-update`.
 
 Key files are plain hex text, whitespace and newlines ignored: 32 hex digits for the AES key, 128 for the public key.

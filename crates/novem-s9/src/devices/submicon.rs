@@ -13,6 +13,10 @@
 //! drops any answer that doesn't echo the command.
 //!
 //! What the answers mean, from the application's reply handlers:
+//! - 0x03: board ID in byte 1 and firmware version in bytes 2 (high) and 4
+//!   (low), decoded at 0x11CC76D90. A firmware update reads them before it
+//!   writes anything (0x11CB2E8D0): a different board stops it, and a
+//!   different version makes it reflash the controller first.
 //! - 0x15: the input port, a 24-bit active-low word; bit 12 is MENU/SET.
 //! - 0x17: byte 1 is the wake reason; 0 is a plain power-on.
 //! - 0x44: the clock, binary hour, minute, second, day, month, year - 2000.
@@ -50,6 +54,12 @@ fn answer_len(command: u8, param: u8) -> usize {
         _ => 4,
     }
 }
+
+/// What the controller reports to 0x03. Firmware 2.1 expects board 0x0F
+/// (eep_fix +0x1800A) and ships controller firmware 1.05 (the USBCHARGE
+/// partition's header +0x0A), so a camera on 2.1 has that version.
+const BOARD_ID: u8 = 0x0F;
+const FIRMWARE_VERSION: u16 = 0x0105;
 
 /// Ladder levels, on the 12-bit scale. Released buttons pull the line up.
 const LADDER: [u16; 5] = [0x000, 0x2E2, 0x688, 0x9A0, 0xC9A];
@@ -331,6 +341,12 @@ impl SystemController {
                 answer[1] = lines.events;
                 lines.events = 0;
             }
+            0x03 => {
+                let [high, low] = FIRMWARE_VERSION.to_be_bytes();
+                answer[1] = BOARD_ID;
+                answer[2] = high;
+                answer[4] = low;
+            }
             _ => {}
         }
         answer
@@ -497,6 +513,13 @@ mod tests {
         send(&mut syscon, [0x45, 0x0C, 0xFF, 0x24, 0, 0, 0, 0]);
         let file = send(&mut syscon, [0x4A, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(file[1 + 0x0C], 0x24);
+    }
+
+    #[test]
+    fn it_reports_its_board_and_version() {
+        let mut syscon = SystemController::default();
+        let answer = send(&mut syscon, [0x03, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(answer, [0x03, 0x0F, 0x01, 0x00, 0x05, 0, 0, 0]);
     }
 
     #[test]
