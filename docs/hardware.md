@@ -10,7 +10,7 @@ Confidence levels: **official** means Panasonic documentation says so; **firmwar
 | --- | --- | --- |
 | SoC | Socionext Milbeaut SC2006, the "L2 Technology" Venus Engine shared with the S5II. Four Cortex-A53 cores, GICv3, 24 MHz generic timer. Core clock unknown | firmware |
 | Accelerators | XM6 vision DSP with two channels, VeriSilicon VIP neural network unit, Vivante GPU | firmware |
-| DRAM | Mapped from `0x4_0000_0000`, at least 2.7 GiB in use, four PHYs. Size and type unknown | unknown |
+| DRAM | LPDDR4 or LPDDR4X, mapped from `0x4_0000_0000`, at least 2.7 GiB in use, four controllers. Size and maker unknown | firmware |
 | Boot storage | Raw NAND on a Cadence controller: 2 KiB pages, 64-byte spare area, 128 KiB blocks. Chip unknown | firmware |
 | Image sensor | 35.6 x 23.8 mm BSI CMOS, 24.2 MP effective (6000 x 4000), 25.3 MP total, 779 phase-detect points, dual native ISO, electronic shutter only | official |
 | Image sensor part | Sony IMX410, the only sensor the firmware names | firmware |
@@ -64,13 +64,13 @@ Kolari Vision's teardown (November 2024) shows a single main PCB reached after r
 
 The kernel's device tree names the board `socionext,pvc04v-MC8259-2ND` and the chip `socionext,sc2006`; U-Boot's own tree says `socionext,milbeaut-sc2006b`. The peripheral compatibles carry the Milbeaut M20V name.
 
-There are four Cortex-A53 cores in one cluster. Linux gets only `cpu@3`: the other three are disabled in its device tree and its command line has `nr_cpu=1`. The service console reports three PMUs, so the RTOS that runs the camera application probably owns the other three cores. That RTOS is a µITRON-style kernel.
+There are four Cortex-A53 cores in one cluster. Linux gets only `cpu@3`: the other three are disabled in its device tree and its command line has `nr_cpu=1`. The service console reports three PMUs, so the RTOS that runs the camera application probably owns the other three cores. That RTOS is SMP T-Kernel 1.00.01 with a µITRON 4.0 layer on top (see [Stage 0](#stage-0)).
 
 The interrupt controller is a GICv3. Its node carries a Panasonic `black-list` property that hands every SPI to the RTOS except 185, 186, 189, 192, 194, 197, 306, 312, 315, 321, 385 to 387, and 416 up. Those are the USB, SD host, pin controller and console UART interrupts Linux actually uses.
 
 The generic timer runs at 24 MHz. The timer node has no `clock-frequency`; U-Boot writes 24 MHz to `CNTFRQ_EL0` on entry. The 25 MHz clock in U-Boot's own tree feeds a different timer block. The kernel's tree has fixed clocks of 48, 24, 27 and 196 MHz. Nothing gives the core clock: the CPU nodes have no clocks or operating points, and the application does its own voltage and frequency scaling.
 
-PSCI is version 0.2 over SMC in the kernel's tree. The image has no TF-A or OP-TEE: `loader1` stays resident at EL3 and answers PSCI itself. U-Boot runs at non-secure EL2 and enters the kernel at EL2.
+PSCI is version 0.2 over SMC in the kernel's tree, though `loader1` reports 1.0. The image has no TF-A or OP-TEE: `loader1` stays resident at EL3 and answers PSCI itself (see [loader1](#loader1)). U-Boot runs at non-secure EL2 and enters the kernel at EL2.
 
 Accelerators, all driven by the application and invisible to Linux:
 
@@ -82,7 +82,7 @@ The image pipeline's power domains include ISP front and back ends, Bayer and YU
 
 ### Memory map
 
-From the kernel's device tree, plus one block the service console dumps. "Off" means disabled in the Linux tree; the RTOS may still use the block.
+From the kernel's device tree, plus one block the service console dumps and the blocks only `loader1` touches (marked n/a). "Off" means disabled in the Linux tree; the RTOS may still use the block.
 
 | Base | Size | Block | Linux |
 | --- | --- | --- | --- |
@@ -92,11 +92,13 @@ From the kernel's device tree, plus one block the service console dumps. "Off" m
 | `0x0C86_F000` | `0x1000` | Pin controller, second window | on |
 | `0x0D00_0000` | `0x1_0000` | GICv3 distributor | on |
 | `0x0D08_0000` | `0x8_0000` | GICv3 redistributors | on |
+| `0x0D14_0000` | | System counter control frame (CNTCR, CNTCV, CNTFID0) | n/a |
 | `0x0D15_1000` | `0x1000` | Pin controller | on |
 | `0x0D15_2000` | `0x3000` | Clock controller | on |
 | `0x0DFF_3000`, `0x0DFF_B000` | `0x1000` each | Always-on domain: external interrupts, pins | off |
+| `0x0DFF_F000` | | Always-on power controller | n/a |
 | `0x0DFF_7400`, `0x0E00_7000` | `0x400` each | DesignWare I3C masters; the first has the USB-C logic at address `0x1D` | off |
-| `0x0E00_0000` | `0x20` | Timer | off |
+| `0x0E00_0000` | 20 x `0x10` | 32-bit timers (the device tree gives `0x20`); one more at `0x0DFF_6000` | off |
 | `0x0E00_1000` | 3 x `0x400` | 64-bit timers | off |
 | `0x0E00_2000` | 4 x `0x400` | PWM, second windows at `0x0E18_0000` + n x `0x1_0000` | off |
 | `0x0E00_4000` | 6 x `0x20` | Up/down counters | off |
@@ -105,6 +107,8 @@ From the kernel's device tree, plus one block the service console dumps. "Off" m
 | `0x0E20_0100` | to `0x0E20_0800` | Audio block, not in the device tree | n/a |
 | `0x0E70_0000` | 8 x `0x10` | USIO UARTs; Linux has `0x0E70_0010` | one on |
 | `0x0F00_0000` | 3 x `0x1000` | SPI | off |
+| `0x1000_0000`, `0x1080_0000` | | Synopsys DesignWare DDR PHYs, broadcast to both at `0x1100_0000` | n/a |
+| `0x1180_0000` | 4 x `0x80_0000` | DDR controllers, broadcast at `0x1380_0000` | n/a |
 | `0x14C0_A000`, `0x14C0_D000`, `0x14C0_E000` | `0x80` each | Interconnect QoS | off |
 | `0x1900_0000` | `0x1_0000` | NAND DMA | off |
 | `0x1980_0000` | `0x1_0000` | Cadence NAND controller | off |
@@ -123,11 +127,11 @@ From the kernel's device tree, plus one block the service console dumps. "Off" m
 
 DRAM sits in a 4 GiB window at `0x4_0000_0000`, both in U-Boot's MMU map and in the SoC bus's DMA ranges. Linux gets a 160 MiB slice. The header of the memory shared with the RTOS is at `0x4_AC00_0000`, so at least 2.7 GiB is populated. The 32-bit DMA buses see DRAM at bus address 0, except the bus with the storage controllers, which sees its first 2 GiB at `0x8000_0000`.
 
-The application lists four SDRAM PHYs in two power domains, and its factory screen has a DRAM maker line with Samsung and Micron as the choices. Neither the type nor the size appears anywhere in the image. The console has a memory log that prints the total in megabytes; capturing it would settle the size.
+The application lists four SDRAM PHYs in two power domains, and its factory screen has a DRAM maker line with Samsung and Micron as the choices. `loader1` sets the type: it writes LPDDR4 mode registers (MR1, 2, 3, 11, 12, 13, 14 and 22), and MR2 = `0x1B` is the read and write latency for clocks up to 1066 MHz. The size appears nowhere in the image. The console has a memory log that prints the total in megabytes; capturing it would settle the size.
 
 ## Boot chain
 
-1. `loader1`, the 128 KiB at the start of flash, is AArch64 DDR PHY training code that loads at `0x0820_0000`.
+1. `loader1`, the 128 KiB at the start of flash, loads at `0x0820_0000`. It sets up clocks, pins, NAND and DRAM, loads the application and stays at EL3 as the PSCI firmware ([below](#loader1)).
 2. The boot table at the start of `program` lists the application at `0x4_0F92_6000`, U-Boot at `0x4_0018_0000`, the gzip kernel at `0x4_0020_0000`, the device tree at `0x4_0129_0000`, the two root file systems at the `slram` addresses, and a glyph table at 0.
 3. U-Boot 2019.07 starts on core 3 at non-secure EL2 (SCR `0x531`, x0 the device tree at `0x4_0129_0000`), after the application sends PSCI CPU_ON for that core. It sets the timer frequency, unzips the kernel to `0x4_0370_0000` and boots it with the device tree. It has no environment storage and no boot delay. It leaves `bootargs` alone but compacts the device tree in place, so the tree in RAM is smaller than the copy in flash.
 4. Linux 4.19.124 starts on one core. Its command line has `console=null loglevel=0`, so nothing reaches the serial port; the log has to be read from the `printk` ring in memory.
@@ -143,7 +147,79 @@ Things the kernel and its user space rely on that the emulator had wrong at firs
 
 With those, `finit` loads the inter-CPU drivers (`iefwcpuiccdrv`, `iefwcpuicsmdrv`), the EEPROM and USB helpers, and `sdd.ko`, and the RTOS's Linux-side task (`NwabTaskMain`) moves on from the state it waits in for Linux.
 
-`loader1` releases cores 1 and 2 with bit 6 of the reset controller's `0x0D15_4244` and core 3 with bit 8. Cores 0 to 2 start the application at secure EL1 at `0x4_0F92_6000`. The application loads boot table entries 2 to 6 itself, which explains its error messages for failing to load Linux and its second root file system.
+`loader1` releases cores 1 and 2 by writing 6 to the reset controller's `0x0D15_4244`, and core 3 by writing 8. Cores 0 to 2 start the application at secure EL1 at `0x4_0F92_6000`. The application loads boot table entries 2 to 6 itself, which explains its error messages for failing to load Linux and its second root file system.
+
+### loader1
+
+`loader1` is all the code that runs before the application. It sits at flash `0x800`, is linked at `0x0820_0000`, runs with the MMU off and keeps its data and stacks in SRAM at `0x0840_0000`. Its console calls are empty in this build, so it prints nothing, and every failure ends in an endless loop.
+
+Every core starts at `0x0820_0000`. Core 0 runs the boot sequence (`0x0820_2250`):
+
+1. Starts the system counter at `0x0D14_0000` at 24 MHz. Every delay uses it.
+2. Powers up the always-on domains through `0x0DFF_F000`, then applies a table of 122 clock, divider, PLL and reset-release writes and a table of 207 pin settings.
+3. Drives GPIO 196 high to hold the power on.
+4. Starts the NAND controller, mounts its flash translation layer and reads the MBR, then the boot table from the first four sectors of `program`.
+5. Asks the sub-microcontroller whether DRAM was left in self-refresh at the last power-off.
+6. Starts DRAM in one of three modes (below).
+7. Programs the interconnect: address decoders, DRAM channel interleave and per-master priorities.
+8. Sets up the GIC. A fixed list of interrupts goes to non-secure group 1, routed to core 3 for Linux; every other SPI stays secure.
+9. Clears the boot-info block at `0x4_0008_0000`, writes the power ICs and fills the block from the sub-microcontroller's replies: input port, wake reason, clock, register file and ADC readings. If any command fails it resets the chip.
+10. Loads boot-table entry 0, the application, then `compress_pr` from `program` sector `0x16600` to `0x4_2EC4_0000`, copying its two header words to `0x4_0008_0100`.
+11. Writes the RTOS region table at `0x4_AC00_0000`, releases cores 1 and 2 and enters the application at secure EL1 (SPSR `0x3C5`).
+
+It never reads flash between `0x2_0000` and `0x8_0000`, so it doesn't load `loader2` or `loader3`.
+
+DRAM goes through two Synopsys DesignWare PHY blocks and four controllers (see the memory map). The training store is MBR partition 1 and starts with `MILBEAUT`.
+
+| Mode | Chosen when | What happens |
+| --- | --- | --- |
+| Full training | The store is missing or invalid | Runs the PHY script in boot-table entry 7, then saves the results to the store |
+| Quickboot | The store is valid | Loads the PHY firmware built into `loader1` with the saved results |
+| Exit retention | The store is valid and the sub-microcontroller says DRAM stayed in self-refresh | Writes back 1215 saved PHY registers, skips the mode-register writes, reloads only the second range of entry 0 and skips `compress_pr` |
+
+Core 3 waits for PSCI CPU_ON, then enters its target at non-secure EL2 (SCR `0x531`, SPSR `0x3C9`) with the context in x0. If the suspend magic `0xDEAD_CAFE_BEEF_0001` is at `0x4_0008_0C08`, it resumes from `0x4_0008_0C00` instead.
+
+At EL3 only the vector for synchronous exceptions from a lower AArch64 level does anything. It handles every such exception as an SMC without reading ESR, and it overwrites x3 with the caller's core number, so CPU_ON takes its context from x4. Bit 30 of the function ID is ignored.
+
+| ID | Call | What `loader1` does |
+| --- | --- | --- |
+| `0x8200_C001` | SiP masked write | 64-bit `*x1 = (*x1 & ~x4) \| (x2 & x4)` to any address, unchecked |
+| `0x8400_0000` | PSCI_VERSION | 1.0 |
+| `0x8400_0001` | CPU_SUSPEND | Power-down spins forever; standby returns -3 |
+| `0x8400_0002` | CPU_OFF | Parks the core in WFI at EL3 |
+| `0x8400_0003` | CPU_ON | Core 3 only |
+| `0x8400_0004` | AFFINITY_INFO | Core 3 only |
+| `0x8400_0008` | SYSTEM_OFF | With x1 non-zero, puts DRAM in self-refresh for a retention boot; then drops GPIO 196 |
+| `0x8400_0009` | SYSTEM_RESET | Spins forever |
+| `0x8400_000A` | PSCI_FEATURES | Mask `0x471F` |
+| `0x8400_000E` | SYSTEM_SUSPEND | Saves the GIC to `0x4_0008_0400`, stores the resume entry and magic, then WFI |
+
+The chip reset (`0x0820_24EC`) stores four reason words at `0x0D15_2200`, then sets bit 0 of `0x0D15_4024`. The words survive the reset, and reason bit 8 rules out a retention boot next time.
+
+### Stage 0
+
+Stage 0 is the first 1.75 MiB of boot-table entry 0, linked at VA `0x1_0F92_6000`. It holds the kernel, SMP T-Kernel 1.00.01, with a µITRON 4.0 layer over it, Panasonic's SDK drivers that must exist before the main image does, and newlib 2.5 or 3.0. Stage 0 and the main image are one link unit: each calls the other through veneers.
+
+Cores 0 to 2 enter at PA `0x4_0F92_6000` with the MMU off; core 3, if it ever got there, would wait in WFE. Core 0 cleans the caches, builds the page tables at `0x4_0FBF_0000` and turns the MMU on, zeroes `.bss` (`0x1_14EC_92E0` to `0x1_17B5_5630`) and writes `0xBEEF_CAFE` to `0x0840_FFF0`. Cores 1 and 2 wait for that word with the MMU off, then turn theirs on with the same tables. The MMU only goes on if `ID_AA64MMFR0_EL1.PARange` is non-zero.
+
+The tables use a 64 KiB granule and a 39-bit VA space:
+
+- the low 4 GiB is identity-mapped as secure device memory;
+- DRAM is cached and non-secure at VA = PA - `0x3_0000_0000`, and uncached at VA = PA.
+
+The kernel starts on all three cores. Its first task reads the CPU PLL, sets up newlib's per-task state and unpacks `compress_pr`, LZ4 from `0x1_2EC4_0000` to `0x1_1C33_6000`, using the unpacked size loader1 left at `0x4_0008_0100`. A retention boot skips the unpack. The task then creates the static kernel objects (329 semaphores, 106 event flags, 69 mutexes, 53 message buffers, 127 tasks), sets the NoC priorities and starts the main image's first task at `0x1_1CA9_CC80`.
+
+Kernel behaviour an emulator has to match:
+
+- System calls are `svc #6` with the function code in x16, and `svc #9` for the debugger calls. All tasks run at EL1.
+- The tick is TMR32 channel 12 (`0x0E00_00C0`, reload 6749 at 6.75 MHz), INTID 259, once a millisecond. The handler also clears the interrupt's pending bit in the distributor.
+- The GIC is driven through the system registers with affinity routing. SGI 0 asks a core to reschedule, SGI 1 is a cross-call and SGI 2 runs timer events bound to a core. An enabled INTID with no handler sends the kernel to address 0.
+- `svc #4` is the T-Monitor console: x16 = 2 prints the character in x0, 4 the string at x0. The kernel's handler does nothing, so its boot messages and errors only appear if the emulator traps the call.
+- A crash stores the exception class, core and ELR at `0x0D15_2200` and `0x0D15_2208`, then resets the chip like loader1 does.
+- 44 spinlocks shared with the other cores' code sit at PA `0x4_0004_0000`, `0x40` apart.
+- `memset` clears with `DC ZVA` unless `DCZID_EL0.DZP` is set. The library also uses NEON, unaligned accesses and exclusive loads and stores. Four kernel delete calls read 8 bytes at PA 0.
+
+The 32-bit timers are 20 channels at `0x0E00_0000` + n x `0x10`, plus channel 20 at `0x0DFF_6000`: a control word, the count at `+0x4` and reload values at `+0x8` and `+0xC`. The block is larger than the `0x20` bytes the device tree gives it.
 
 ## Storage
 
@@ -183,10 +259,10 @@ The application drives everything else, and the device tree doesn't describe any
 
 The emulator boots the application far enough to start its UI tasks. Each block below is modelled from the application's own driver code; the addresses in brackets are where to look.
 
-- Sub-microcontroller: USIO channel 5 at `0x0E70_0050`, 4 Mbaud 8E1, no DMA. The SoC sends 8-byte frames; each answer has a fixed length per command and echoes the command in its first byte, and `0xFE` is a NAK. If a boot command fails, `loader1` powers off (`0x0820_24EC`). The application reads the input port only when the 0x56 poll reports bit 0, and keeps the screen dark until it has read it once. The real camera shows its first-start prompt right after power-on without a key press, so the controller must have that event pending at power-on; modelled that way, the time zone prompt appears 0.4 to 0.9 emulated seconds after power-on. Keys arrive as a port bit (MENU/SET is bit 12, active low) and as resistor ladders on its ADC channels: channel 10 has Up `0x9A0`, Down `0x2E2`, Right `0x688` and Left `0`; channel 11 has Cancel `0` and Playback `0x2E2`; channel 6 has Q.MENU `0` and DISP `0x2E2`. A ladder matches within `0xE0`. The mode dial is on channels 5 and 7, read on every key scan (`0x11CACB3B0`, channels `0x15` and `0x17` of the ADC API `0x11CAA3220`). Five ladder steps on each give ten positions: C1, C2, C3, iA and P on channel 5, S&Q, Creative Video, M, S and A on channel 7. The pairing comes from turning the emulated dial: every position changes live view's mode icon to the matching one, and C3 shows `C3-1`. The battery check (`0x11C7A01A0`) powers off below 6.43 V.
+- Sub-microcontroller: USIO channel 5 at `0x0E70_0050`, 4 Mbaud 8E1, no DMA. The SoC sends 8-byte frames; each answer has a fixed length per command and echoes the command in its first byte, and `0xFE` is a NAK. If a boot command fails, `loader1` resets the chip (`0x0820_24EC`). The application reads the input port only when the 0x56 poll reports bit 0, and keeps the screen dark until it has read it once. The real camera shows its first-start prompt right after power-on without a key press, so the controller must have that event pending at power-on; modelled that way, the time zone prompt appears 0.4 to 0.9 emulated seconds after power-on. Keys arrive as a port bit (MENU/SET is bit 12, active low) and as resistor ladders on its ADC channels: channel 10 has Up `0x9A0`, Down `0x2E2`, Right `0x688` and Left `0`; channel 11 has Cancel `0` and Playback `0x2E2`; channel 6 has Q.MENU `0` and DISP `0x2E2`. A ladder matches within `0xE0`. The mode dial is on channels 5 and 7, read on every key scan (`0x11CACB3B0`, channels `0x15` and `0x17` of the ADC API `0x11CAA3220`). Five ladder steps on each give ten positions: C1, C2, C3, iA and P on channel 5, S&Q, Creative Video, M, S and A on channel 7. The pairing comes from turning the emulated dial: every position changes live view's mode icon to the matching one, and C3 shows `C3-1`. The battery check (`0x11C7A01A0`) powers off below 6.43 V.
 - Real-time clock: the sub-microcontroller's. Command 0x44 reads it and 0x43 sets it, as hour, minute, second, day, month and year since 2000. The application reads it twice at boot and then only when the 0x56 poll reports bit 2 (`0x11CC784A0` sends 0x44 through `0x11CC79110`; `0x11CC9A4C0` keeps the reply). Bit 0 of the same poll makes it read the input port with 0x15, and bits 1, 3 and 4 go back with 0x57. `rtc_msec_ctrl.c` adds milliseconds from the 27 MHz timers, which only makes sense if the clock event comes every second, so the model raises bit 2 once a second. With that the Clock Set screen moves on with emulated time. The SoC has no RTC block of its own.
 - Battery: the camera measures the two-cell battery three ways: the system controller's ADC channels 2 and 3, which the reply handler (`0x11CC75660`) scales by 25/100 and 271/1000 into hundredths of a volt, and channel 2 of the SoC's own ADC at `0x0DFF_5000`, which is in hundredths already. `bat_main.c` (`0x11C7A0CB0`) takes the lower of channel 3 and the SoC reading and counts the icon down a bar at 8.06, 7.75, 7.50, 7.14 and 6.78 V (table `0x10FA4B470`, stepped by `0x11C7A1960` after a hold time). While the camera is busy it holds the last reading, so a sudden drop shows only after the next power-on. Booted at 50, 25 and 10 percent on the emulator's curve, live view shows three, two and one bars; at 0 percent the camera powers off before the first screen.
-- Power ICs: loader1 (`0x0820_0704`) writes fourteen register pairs to `0x6B` from a table at `0x0820_CF88`, then register `0x0C` again (`0xE0` or `0xF0`, depending on bit 4 of a register it reads first), then six pairs to `0x66`. The application's `power_ic_v11_standard.c` (`0x11CB571E0` onwards) rewrites `0x6B` register `0x0C` and has a debug path that reads `0x66`, `0x68` and `0x6B` back. Neither checks the values, so the model is three plain register files.
+- Power ICs: loader1 (`0x0820_0704`) writes fourteen register pairs to `0x6B` from a table at `0x0820_CF88`, then register `0x0C` (`0xE0` when bit 4 of the sub-microcontroller's register-file byte 13 is set, `0xF0` when it's clear), then six pairs to `0x66`. The application's `power_ic_v11_standard.c` (`0x11CB571E0` onwards) rewrites `0x6B` register `0x0C` and has a debug path that reads `0x66`, `0x68` and `0x6B` back. Neither checks the values, so the model is three plain register files.
 - Dials and shutter are SoC pins. The control dial interrupts on pin 141 with direction on pin 198, the front dial on pins 199 and 124, and the shutter on pins 177 and 178.
 - The front dial is a quadrature encoder. Pin 124 raises main EXIU input 25 (interrupt 100) and pin 199 always-on EXIU input 15 (interrupt 411); both handlers run the same routine (`0x11CAC9E40`), which reads both pins and counts one step per edge, up when A and B differ on an A edge or match on a B edge. Each step turns the menu one page, so one detent is one edge.
 - The always-on pin controller's interrupt unit is at `0x0DFF_3000`, the `exiu` window of `pinctrl@dffb000` in Linux's device tree, with the same registers as the main one. Its 16 inputs raise GIC SPIs 364 to 379; the application numbers them 0 to 15 (`DD_EXIU`, `0x11CE355D0`).
@@ -279,7 +355,7 @@ With that line the kernel mounts the squashfs root read-only on device 31:0 and 
 
 | What | What would settle it |
 | --- | --- |
-| DRAM size and type | The console's memory log and the factory screen's DRAM maker line |
+| DRAM size and maker | The console's memory log and the factory screen's DRAM maker line |
 | CPU clock | A live clock dump, or the application's DVFS tables |
 | NAND chip | Its ID, read on the camera |
 | I2C devices and addresses | A sweep with the console's register read commands |

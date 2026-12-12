@@ -99,9 +99,9 @@ pub const COMPONENTS: &[Component] = &[
     ),
     c(
         "DRAM",
-        "Mapped from 0x4_0000_0000, at least 2.7 GiB in use, four PHYs. Size and type unknown",
+        "LPDDR4 or LPDDR4X, mapped from 0x4_0000_0000, at least 2.7 GiB in use, four controllers. Size and maker unknown",
         None,
-        Unknown,
+        Firmware,
     ),
     c(
         "Boot storage",
