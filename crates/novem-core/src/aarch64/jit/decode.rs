@@ -609,9 +609,8 @@ fn data_processing_imm(insn: u32, pc: u64) -> Option<Op> {
             let n = (insn >> 22) & 1;
             let immr = (insn >> 16) & 0x3F;
             let imms = (insn >> 10) & 0x3F;
-            // The reserved 32-bit forms with a 6-bit field stay with the
-            // interpreter.
-            if opc == 0b11 || (!sf && (n == 1 || immr >= 32 || imms >= 32)) {
+            // Reserved forms go to the interpreter, which traps them.
+            if opc == 0b11 || n != u32::from(sf) || (!sf && (immr >= 32 || imms >= 32)) {
                 return None;
             }
             Some(Op::Bitfield {
@@ -626,11 +625,9 @@ fn data_processing_imm(insn: u32, pc: u64) -> Option<Op> {
         _ => {
             let op21 = (insn >> 29) & 3;
             let n = (insn >> 22) & 1;
-            if op21 != 0 || (!sf && n == 1) {
-                return None;
-            }
+            let o0 = (insn >> 21) & 1;
             let lsb = ((insn >> 10) & 0x3F) as u8;
-            if !sf && lsb >= 32 {
+            if op21 != 0 || o0 != 0 || n != u32::from(sf) || (!sf && lsb >= 32) {
                 return None;
             }
             Some(Op::Extr {

@@ -406,6 +406,17 @@ impl Aarch64 {
             self.set_vreg(rd, value, datasize);
             return ok();
         }
+        // Reserved vector forms: 64-bit lanes need Q, some ops have none,
+        // SQDMULH has no bytes and PMUL only bytes.
+        if !scalar {
+            let no_doubles = matches!(opcode, 0x00 | 0x02 | 0x04 | 0x0C..=0x0F | 0x12..=0x16);
+            if (size == 3 && (datasize == 64 || no_doubles))
+                || (opcode == 0x16 && size == 0)
+                || (opcode == 0x13 && u == 1 && size != 0)
+            {
+                return None;
+            }
+        }
         let esize = 8 << size;
         let elements = (datasize / esize) as usize;
         let signed = u == 0;
@@ -599,7 +610,8 @@ impl Aarch64 {
         };
         let pairwise = u == 1 && a_bit == 0 && matches!(opcode, 0x18 | 0x1A | 0x1E)
             || u == 1 && a_bit == 1 && matches!(opcode, 0x18 | 0x1E);
-        if scalar && pairwise {
+        // Double lanes in a 64-bit vector are reserved.
+        if scalar && pairwise || !scalar && esize == 64 && datasize == 64 {
             return None;
         }
         let elements = (datasize / esize).max(1) as usize;

@@ -279,7 +279,8 @@ impl Aarch64 {
                 let imms = (insn >> 10) & 0x3F;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
-                if !sf && n == 1 {
+                // N has to match sf, and a 32-bit form takes 5-bit fields.
+                if n != u32::from(sf) || (!sf && (immr >= 32 || imms >= 32)) {
                     self.undefined_count += 1;
                     return Err(Trap::undefined());
                 }
@@ -325,7 +326,8 @@ impl Aarch64 {
                 let imms = (insn >> 10) & 0x3F;
                 let rn = (insn >> 5) & 0x1F;
                 let rd = insn & 0x1F;
-                if op21 != 0 || (!sf && n == 1) {
+                let o0 = (insn >> 21) & 1;
+                if op21 != 0 || o0 != 0 || n != u32::from(sf) || (!sf && imms >= 32) {
                     self.undefined_count += 1;
                     return Err(Trap::undefined());
                 }
@@ -1379,5 +1381,31 @@ mod tests {
             Err(Trap::Sync { esr, .. }) => assert_eq!(esr >> 26, 0x17),
             other => panic!("SMC at EL1 goes to EL3: {other:?}"),
         }
+    }
+
+    #[test]
+    fn reserved_bitfield_and_extract_forms_are_undefined() {
+        let mut bus = Bus::new(crate::UnmappedPolicy::Fault);
+        let mut cpu = Aarch64::new(Aarch64Config::default());
+        // EXTR w0, w1, w2, #40; EXTR x0 with N clear; UBFM w0 with immr 33
+        // and with imms 33; SBFM x0 with N clear.
+        for insn in [
+            0x1382_A020,
+            0x9382_0420,
+            0x5321_0020,
+            0x5300_8420,
+            0x9300_0420,
+        ] {
+            let before = cpu.undefined_count();
+            assert!(cpu.execute(&mut bus, insn, 0x8000).is_err(), "{insn:#x}");
+            assert_eq!(cpu.undefined_count(), before + 1, "{insn:#x}");
+        }
+        // EXTR w0, w1, w2, #8 and UBFM w0, w1, #4, #7 still run.
+        cpu.x[1] = 0x1234_5678;
+        cpu.x[2] = 0x9ABC_DEF0;
+        cpu.execute(&mut bus, 0x1382_2020, 0x8000).unwrap();
+        assert_eq!(cpu.x[0], 0x789A_BCDE);
+        cpu.execute(&mut bus, 0x5304_1C20, 0x8000).unwrap();
+        assert_eq!(cpu.x[0], 0x7);
     }
 }
